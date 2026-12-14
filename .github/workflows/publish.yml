@@ -1,0 +1,204 @@
+name: Publish
+# Releases of the golden measurements file are produced only where the repository variable GOLDEN_RELEASES is true.
+# Where it is unset, every run of this workflow is skipped.
+# The failure alert posts only when the secret GOLDEN_SLACK_WEBHOOK_URL is set.
+# Published releases must not be deleted: the newest release is the append-only baseline of the next run.
+'on':
+  schedule:
+    - cron: "0 22 * * *"
+  workflow_dispatch:
+    inputs:
+      reason:
+        description: Reason for manual publication
+        type: string
+        required: true
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+concurrency:
+  group: publish
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: vars.GOLDEN_RELEASES == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      MANUAL_REASON: ${{ inputs.reason }}
+      # Release tags are TAG_PREFIX + date, used for both the lookup and the creation.
+      TAG_PREFIX: prod-
+      SIGNING_IDENTITY: https://github.com/${{ github.repository }}/.github/workflows/publish.yml@refs/heads/main
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -r requirements.txt
+      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+      - name: Check the ref
+        id: ref
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_REF" != refs/heads/main ]; then
+            echo '::error::Publish must run from main'
+            exit 1
+          fi
+          echo "private=$(gh api "repos/$GITHUB_REPOSITORY" --jq .private)" >> "$GITHUB_OUTPUT"
+      - name: Find and verify the previous release
+        id: previous
+        run: |
+          set -euo pipefail
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[] | select(.draft | not) | .tag_name' > tags.txt
+          tag=$(python scripts/tags.py previous --prefix "$TAG_PREFIX" < tags.txt)
+          if [ -z "$tag" ]; then
+            # First run: a committed seed file, when there is one, is the baseline.
+            if [ -f seed/golden-measurements.json ]; then
+              python scripts/validate.py seed/golden-measurements.json --inputs inputs/prod.json
+              echo 'file=seed/golden-measurements.json' >> "$GITHUB_OUTPUT"
+              echo 'seed=true' >> "$GITHUB_OUTPUT"
+            else
+              echo 'no release and no seed file: first run'
+            fi
+            exit 0
+          fi
+          mkdir -p previous
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern 'golden-measurements.json*' --dir previous
+          cosign verify-blob previous/golden-measurements.json \
+            --bundle previous/golden-measurements.json.sigstore.json \
+            --certificate-identity "$SIGNING_IDENTITY" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com
+          echo 'file=previous/golden-measurements.json' >> "$GITHUB_OUTPUT"
+      - name: Build the file
+        id: build
+        env:
+          PREVIOUS: ${{ steps.previous.outputs.file }}
+          SEED: ${{ steps.previous.outputs.seed }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          args=(--inputs inputs/prod.json --output dist/golden-measurements.json --published-at "$(date -u +%FT%TZ)")
+          if [ -n "$PREVIOUS" ]; then
+            args+=(--previous "$PREVIOUS")
+          fi
+          if [ "$SEED" = true ]; then
+            args+=(--first-release)
+          fi
+          code=0
+          python scripts/publish.py "${args[@]}" || code=$?
+          if [ "$code" -eq 3 ]; then
+            echo 'nothing changed: no release'
+            echo 'changed=false' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$code" -ne 0 ]; then
+            exit "$code"
+          fi
+          echo 'changed=true' >> "$GITHUB_OUTPUT"
+      - name: Validate the file
+        if: steps.build.outputs.changed == 'true'
+        env:
+          PREVIOUS: ${{ steps.previous.outputs.file }}
+        run: |
+          set -euo pipefail
+          args=(dist/golden-measurements.json --inputs inputs/prod.json)
+          if [ -n "$PREVIOUS" ]; then
+            args+=(--previous "$PREVIOUS")
+          fi
+          python scripts/validate.py "${args[@]}"
+      - name: Sign the file
+        if: steps.build.outputs.changed == 'true'
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum golden-measurements.json > SHA256SUMS)
+          cosign sign-blob --yes --bundle dist/golden-measurements.json.sigstore.json dist/golden-measurements.json
+          cosign verify-blob dist/golden-measurements.json \
+            --bundle dist/golden-measurements.json.sigstore.json \
+            --certificate-identity "$SIGNING_IDENTITY" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com
+      # A build provenance attestation is made only when the repository is public; in a private repository this step
+      # is skipped and the cosign bundle is the only signature.
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        if: steps.build.outputs.changed == 'true' && steps.ref.outputs.private == 'false'
+        with:
+          subject-path: dist/golden-measurements.json
+      - name: Create the release
+        if: steps.build.outputs.changed == 'true'
+        env:
+          PREVIOUS: ${{ steps.previous.outputs.file }}
+        run: |
+          set -euo pipefail
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[] | select(.draft | not) | .tag_name' > tags.txt
+          tag=$(python scripts/tags.py next --prefix "$TAG_PREFIX" --date "$(date -u +%F)" < tags.txt)
+          python - "$PREVIOUS" > dist/notes.md <<'PY'
+          import json
+          import sys
+          sys.path.insert(0, 'scripts')
+          from validate import entries
+          new = entries(json.load(open('dist/golden-measurements.json')))
+          old = entries(json.load(open(sys.argv[1]))) if sys.argv[1] else {}
+          added = [path for path in new if path not in old]
+          print(f'Added entries: {len(added)}')
+          for table in ('images', 'compose_files', 'os_images'):
+              print(f'- {table}: {sum(path.startswith(table + "[") for path in added)}')
+          document = json.load(open('dist/golden-measurements.json'))
+          images = sorted(
+              f'{name}@{digest} ' + (f'commit {entry["commit"]}' if 'commit' in entry else 'upstream')
+              for name, digests in document['images'].items() for digest, entry in digests.items()
+              if f'images[{name}][{digest}]' in added)
+          files = sorted(
+              f'{entry["path"]} sha256:{key} commit {entry["commit"]}'
+              for key, entry in document['compose_files'].items() if f'compose_files[{key}]' in added)
+          systems = sorted(
+              f'{entry["id"]} {key}' for key, entry in document['os_images'].items() if f'os_images[{key}]' in added)
+          shapes = []
+          for key, entry in document['os_images'].items():
+              if f'os_images[{key}]' in old:
+                  for shape in entry['shapes'][len(old[f'os_images[{key}]']['shapes']):]:
+                      vm = shape.get('vm_config', {})
+                      shapes.append(f'{entry["id"]} {key} vcpus {vm.get("vcpus", "?")} '
+                                    f'memory_bytes {vm.get("memory_bytes", "?")} gpus {vm.get("gpus", "?")}')
+          shapes.sort()
+          for title, lines in (('Images', images), ('Compose files', files), ('OS images', systems),
+                               ('OS image shapes', shapes)):
+              if lines:
+                  print(f'\n{title}:')
+                  for line in lines:
+                      print(f'- {line}')
+          PY
+          if [ -n "${MANUAL_REASON:-}" ]; then
+            printf '\nManual publication: %s\n' "$(tr -s '[:space:]' ' ' <<< "$MANUAL_REASON")" >> dist/notes.md
+          fi
+          # A tag name used by a release that was later deleted can never be used again, and such a name is not in
+          # the release list. When creation is refused for that reason, take the next name of the day and retry.
+          for attempt in 1 2 3 4 5; do
+            if gh release create "$tag" --target "$GITHUB_SHA" --title "$tag" --notes-file dist/notes.md --latest \
+                 dist/golden-measurements.json dist/golden-measurements.json.sigstore.json dist/SHA256SUMS 2> create.err; then
+              cat create.err
+              exit 0
+            fi
+            cat create.err
+            if ! grep -q 'tag_name was used by an immutable release' create.err; then
+              exit 1
+            fi
+            echo "tag $tag was used by an earlier release; trying the next name (attempt $attempt of 5)"
+            echo "$tag" >> tags.txt
+            tag=$(python scripts/tags.py next --prefix "$TAG_PREFIX" --date "$(date -u +%F)" < tags.txt)
+          done
+          echo 'every release name tried today was refused as used before' >&2
+          exit 1
+      - name: Alert on failure
+        if: failure()
+        env:
+          WEBHOOK_URL: ${{ secrets.GOLDEN_SLACK_WEBHOOK_URL }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ -z "$WEBHOOK_URL" ]; then
+            echo 'no webhook configured; alert skipped'
+            exit 0
+          fi
+          payload=$(jq -n --arg name "$GITHUB_WORKFLOW" --arg url "$RUN_URL" '{text: "\($name) failed: \($url)"}')
+          curl -sS --fail-with-body -X POST -H 'Content-Type: application/json' --data "$payload" "$WEBHOOK_URL"
