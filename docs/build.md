@@ -20,8 +20,8 @@ checks of an image of ours.
 
 An entry is accepted when `valid_from <= now` and it has no `revoked_at` (or `now` is before it).
 `valid_from` is a full RFC 3339 UTC time. For an entry added by a run it is `published_at` plus 4 hours; the
-validator enforces this for every entry that is new against `--previous`. Entries carried over from the seed file
-(see below) keep the date the seed gives them.
+validator enforces this for every entry that is new against `--previous`. Entries carried over from the starting file
+of the first release (see below) keep the date that file gives them.
 
 A shape of an OS image entry that is part of the entry when it is first published has no `valid_from` of its own:
 the entry's applies. A shape that a later file appends to an existing entry carries its own `valid_from`, again
@@ -141,16 +141,11 @@ step is skipped.
 The failure alert posts to a chat webhook only when the secret `GOLDEN_SLACK_WEBHOOK_URL` is set. Without it the
 alert step prints a note and the failure is visible only in the Actions run.
 
-### First release from a seed
+### First release
 
-When no release exists yet and the file `seed/golden-measurements.json` is committed, the workflow validates it
-(`validate.py --inputs`; it is not cosign-verified) and uses it as the previous file, so the first release keeps
-every entry the seed lists, with the dates the seed gives them. The seed has the same form as a release file
-(schema, canonical form) and the signing block of `inputs/prod.json`. Its `published_at` must not be later than the
-first run, because the first file may not go back in `published_at`. The seed is only read while no release exists
-and changes only through a reviewed change. When no release and no seed exist, the first run starts from nothing.
-The first release is cut even when the run finds nothing beyond the seed (`publish.py --first-release`): it then has
-the seed's entries and the `published_at` of the run.
+The first release was built from a starting file that has since been removed from the repository. That file had the
+same form as a release file, and the first release kept every entry it listed, with the dates it gave them. Later
+releases take their previous file from the latest signed release.
 
 ## Verifying a download
 
@@ -174,8 +169,8 @@ Select releases whose tag starts with `prod-`.
 
 - Do not delete a published release. The next run finds its previous file from the list of published releases and
   verifies it with cosign, so that release is the append-only baseline. Its tag name can never be reused. If the
-  newest release is deleted, the next run uses the next older release, or the seed file, or starts from nothing when
-  neither is left, and the new file then no longer contains the entries of the deleted release.
+  newest release is deleted, the next run uses the next older release, or starts from nothing when
+  none is left, and the new file then no longer contains the entries of the deleted release.
 - The signing identity in `inputs/prod.json` names this repository and `publish.yml` on `main`. A file signed under
   another identity is not accepted as a previous file.
 

@@ -82,13 +82,12 @@ release.
 ## 4. Layout
 
 The file is one JSON object with sorted keys. The examples in this guide are taken from
-`seed/golden-measurements.json`, the file that the first release of this repository builds on. Example of the top
-level (maps shortened):
+the release `prod-2026-12-14`. Example of the top level (maps shortened):
 
 ```json
 {
   "environment": "prod",
-  "published_at": "2026-12-12T17:27:38Z",
+  "published_at": "2026-12-14T20:21:13Z",
   "schema_version": 1,
   "signing": {
     "certificate_identity": "https://github.com/nearai/golden-measurements/.github/workflows/publish.yml@refs/heads/main",
@@ -304,14 +303,14 @@ Compare the times as UTC times. Use a trustworthy clock.
 
 **The four hours.** For an entry that a release adds, `valid_from` is the release's `published_at` plus four hours.
 The gap is a notice period. A new value is public for four hours before any verifier accepts it, so people who run
-verifiers or deploy systems see it before it counts. The first file of the series carries the entries of its seed file
-with the dates the seed gives them.
+verifiers or deploy systems see it before it counts. The first file of the series carries the entries of its starting file
+with the dates that file gives them.
 
 **Shapes added later.** A shape that is part of an OS image entry when the entry is first published has no
 `valid_from` of its own; the entry's applies. A later release can append a shape to an existing OS image entry. That
 shape carries its own `valid_from`, again the later release's `published_at` plus four hours. Accept the registers
 and `vm_config` of such a shape from its own `valid_from` on, and never before the entry's `valid_from`. A shape is
-accepted only while its entry is accepted, so the entry's `revoked_at` ends all of its shapes. In the seed file, the OS image `os:dstack-nvidia-0.5.12` has a second shape that begins like this:
+accepted only while its entry is accepted, so the entry's `revoked_at` ends all of its shapes. In the release `prod-2026-12-14`, the OS image `os:dstack-nvidia-0.5.12` has a second shape that begins like this:
 
 ```json
 {
@@ -436,9 +435,9 @@ These checks stay with the verifier. The file has no lookup for them:
 ## 7. A worked example
 
 This example takes one report for an inference VM, requested through `/v1/attestation/report`, and checks the
-VM against `seed/golden-measurements.json` (published at `2026-12-12T17:27:38Z`). It uses the steps of section 6.2.
+VM against the release `prod-2026-12-14` (published at `2026-12-14T20:21:13Z`). It uses the steps of section 6.2.
 Hashes and digests are shortened to 12 hex characters followed by `…`. The example runs at
-`now = 2026-12-13T03:00:00Z`, which is later than every `valid_from` that the example uses.
+`now = 2026-12-15T03:00:00Z`, which is later than every `valid_from` that the example uses.
 
 1. **OS image.** `info.os_image_hash` is `3bb7d262416f…`. It is in `os_images` under `id` `os:dstack-nvidia-0.5.15`,
    `kind` `inference`, `valid_from` `2026-12-11T20:39:17Z`. Accepted.
