@@ -162,8 +162,11 @@ jobs:
                       shapes.append(f'{entry["id"]} {key} vcpus {vm.get("vcpus", "?")} '
                                     f'memory_bytes {vm.get("memory_bytes", "?")} gpus {vm.get("gpus", "?")}')
           shapes.sort()
+          revoked = sorted(
+              path + ' revoked_at ' + entry['revoked_at'] for path, entry in new.items()
+              if 'revoked_at' in entry and 'revoked_at' not in old.get(path, {}))
           for title, lines in (('Images', images), ('Compose files', files), ('OS images', systems),
-                               ('OS image shapes', shapes)):
+                               ('OS image shapes', shapes), ('Revoked', revoked)):
               if lines:
                   print(f'\n{title}:')
                   for line in lines:

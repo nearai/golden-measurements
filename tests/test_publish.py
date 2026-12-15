@@ -1,13 +1,16 @@
 """Checks for scripts/publish.py."""
+import contextlib
 import hashlib
+import io
 import json
 import os
 import sys
 import unittest
+from datetime import datetime, timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from fakes import (BUILD, COMPOSE_CRLF, COMPOSE_NO_NEWLINE, D, PUBLISH, T0, T1, FakeNetwork,  # noqa: E402
+from fakes import (BUILD, clone, COMPOSE_CRLF, COMPOSE_NO_NEWLINE, D, PUBLISH, T0, T1, FakeNetwork,  # noqa: E402
                       make_document, make_inputs, publish, row, text_of)
 import validate  # noqa: E402
 
@@ -58,6 +61,37 @@ class CanonicalNameTest(unittest.TestCase):
             self.assertNotIn("${", name)
             self.assertNotIn(":-", name)
             self.assertEqual(publish.canonical_name(name), name)
+
+    def test_comments_are_ignored(self):
+        a, b, c, d = D("a"), D("b"), D("c"), D("d")
+        text = "\n".join([
+            f"# image: nearaidev/commented@{a}",
+            f"    # image: nearaidev/indented@{b}",
+            f"\t# image: nearaidev/tabbed@{b}",
+            f"image: nearaidev/real@{c} # was nearaidev/old@{d}",
+            f"image: nearaidev/other@{d}\t# trailing",
+        ])
+        self.assertEqual(publish.extract_images(text), {("nearaidev/real", c), ("nearaidev/other", d)})
+
+    def test_a_hash_after_a_letter_is_not_a_comment_so_the_text_after_it_is_read(self):
+        a, b = D("a"), D("b")
+        text = f"image: nearaidev/name#frag@{a}\nurl: https://example.org/page#top nearaidev/x@{b}\n"
+        # The # does not hide what follows it: the references on both lines are still read.
+        self.assertEqual(publish.extract_images(text), {("frag", a), ("nearaidev/x", b)})
+
+    def test_references_outside_image_keys_are_still_found(self):
+        a, b = D("a"), D("b")
+        text = f"environment:\n  - ENGINE=nearaidev/engine@{a}\n  - OTHER=nearaidev/o@{b} # note\n"
+        self.assertEqual(publish.extract_images(text), {("nearaidev/engine", a), ("nearaidev/o", b)})
+
+    def test_comment_lines_with_crlf(self):
+        a, b = D("a"), D("b")
+        text = f"# image: nearaidev/x@{a}\r\nimage: nearaidev/y@{b} # c\r\n"
+        self.assertEqual(publish.extract_images(text), {("nearaidev/y", b)})
+
+    def test_hash_after_whitespace_in_a_quoted_string_ends_the_line(self):
+        a = D("a")
+        self.assertEqual(publish.extract_images(f'command: "echo # nearaidev/x@{a}"\n'), set())
 
 
 class HarvestTest(unittest.TestCase):
@@ -300,6 +334,36 @@ class ProductionTagTest(unittest.TestCase):
         net.tag_rows["nearaidev/engine"] += [row("v1", D("e")), row("v2", D("f"))]
         make_document(net=net)
         self.assertEqual(sorted(net.tag_listings), ["nearaidev/app", "nearaidev/engine", "nearaidev/other"])
+
+    def test_commented_out_image_with_only_a_staging_tag_is_not_listed(self):
+        net = self.net_with([row("prod-1", D("b")), row("staging", D("e"))])
+        net.files["prod/three.yaml"] = f"services:\n  a:\n    # image: nearaidev/engine@{D('e')}\n".encode()
+        document = make_document(net=net)
+        self.assertNotIn(D("e"), document["images"]["nearaidev/engine"])
+        self.assertIn(hashlib.sha256(net.files["prod/three.yaml"]).hexdigest(), document["compose_files"])
+
+    def test_the_same_reference_uncommented_still_fails(self):
+        net = self.net_with([row("prod-1", D("b")), row("staging", D("e"))])
+        net.files["prod/three.yaml"] = f"services:\n  a:\n    image: nearaidev/engine@{D('e')}\n".encode()
+        with self.assertRaises(publish.Rejected):
+            make_document(net=net)
+
+    def test_comments_do_not_change_the_hashed_bytes(self):
+        raw = f"# image: nearaidev/engine@{D('e')}\nimage: nearaidev/engine@{D('b')} # c\n".encode()
+        net = FakeNetwork()
+        net.files["prod/three.yaml"] = raw
+        self.assertIn(hashlib.sha256(raw).hexdigest(), make_document(net=net)["compose_files"])
+
+    def test_digest_named_by_several_compose_files_is_verified_once(self):
+        net = FakeNetwork()
+        for name in ("three", "four"):
+            net.files[f"prod/{name}.yaml"] = f"image: nearaidev/engine@{D('e')}\n".encode()
+        net.attestations[("nearaidev/engine", D("e"))] = PUBLISH
+        net.tag_rows["nearaidev/engine"] += [row("v1", D("e"))]
+        document = make_document(net=net)
+        self.assertIn(D("e"), document["images"]["nearaidev/engine"])
+        self.assertEqual(net.calls.count(("nearaidev/engine", D("e"))), 1)
+        self.assertEqual(net.tag_listings.count("nearaidev/engine"), 1)
 
     def test_missing_image_tags_key_rejects(self):
         for change in (lambda i: i.pop("image_tags"), lambda i: i["image_tags"].pop("not_production"),
@@ -597,6 +661,489 @@ class ComposeRuleTest(unittest.TestCase):
         net.attestations[("nearaidev/engine", D("b"))] = BUILD  # not allowed for compose_images
         with self.assertRaises(publish.Rejected):
             make_document(net=net)
+
+
+class RevokedTest(unittest.TestCase):
+    """The optional `revoked` list of the inputs sets revoked_at on existing entries."""
+
+    WHEN = "2026-01-03T00:00:00Z"
+    FILE = hashlib.sha256(COMPOSE_NO_NEWLINE).hexdigest()
+    OS = "4" * 64
+
+    def inputs_with(self, *items):
+        inputs = make_inputs()
+        inputs["revoked"] = list(items)
+        return inputs
+
+    def image_item(self, when=None, name="nearaidev/app", digest=None):
+        return {"image": name, "digest": digest or D("a"), "revoked_at": when or self.WHEN}
+
+    def all_items(self, when=None):
+        return [self.image_item(when), {"compose_file": self.FILE, "revoked_at": when or self.WHEN},
+                {"os_image": self.OS, "revoked_at": when or self.WHEN}]
+
+    def build(self, previous, *items, net=None, published_at=T1):
+        return publish.build(self.inputs_with(*items), net or FakeNetwork(), previous, published_at)
+
+    def test_sets_revoked_at_and_nothing_else(self):
+        first = make_document(T0)
+        document, changed = self.build(first, *self.all_items())
+        self.assertTrue(changed)  # a new revoked_at alone cuts a release
+        without = lambda entry: {k: v for k, v in entry.items() if k != "revoked_at"}
+        for entry, old in ((document["images"]["nearaidev/app"][D("a")], first["images"]["nearaidev/app"][D("a")]),
+                           (document["compose_files"][self.FILE], first["compose_files"][self.FILE]),
+                           (document["os_images"][self.OS], first["os_images"][self.OS])):
+            self.assertEqual(entry["revoked_at"], self.WHEN)
+            self.assertEqual(without(entry), old)
+        self.assertEqual(document["images"]["nearaidev/other"], first["images"]["nearaidev/other"])
+        self.assertEqual(len(document["compose_files"]), len(first["compose_files"]))
+        self.assertEqual(document["published_at"], "2026-01-03T22:00:00Z")
+
+    def test_validator_accepts_the_result(self):
+        first = make_document(T0)
+        document, _ = self.build(first, *self.all_items())
+        self.assertEqual(validate.check(text_of(document), first, inputs=make_inputs()), [])
+
+    def test_revoked_in_the_run_that_adds_the_entry(self):
+        net = FakeNetwork()
+        net.tags["nearaidev/app"] = D("f")
+        net.tag_rows["nearaidev/app"] = [row("prod", D("f"))]
+        net.attestations[("nearaidev/app", D("f"))] = BUILD
+        first = make_document(T0)
+        document, changed = self.build(first, self.image_item(digest=D("f")), net=net)
+        self.assertTrue(changed)
+        entry = document["images"]["nearaidev/app"][D("f")]
+        self.assertEqual((entry["revoked_at"], entry["valid_from"]), (self.WHEN, "2026-01-04T02:00:00Z"))
+        self.assertEqual(validate.check(text_of(document), first, inputs=make_inputs()), [])
+
+    def test_item_for_an_entry_that_is_not_in_the_file_fails(self):
+        first = make_document(T0)
+        for item in ({"image": "nearaidev/app", "digest": D("9"), "revoked_at": self.WHEN},
+                     {"image": "nearaidev/nothing", "digest": D("a"), "revoked_at": self.WHEN},
+                     {"compose_file": "9" * 64, "revoked_at": self.WHEN},
+                     {"os_image": "9" * 64, "revoked_at": self.WHEN}):
+            with self.assertRaises(publish.Rejected) as caught:
+                self.build(first, item)
+            self.assertIn("revoked[0]", str(caught.exception))
+            self.assertIn(next(v for k, v in item.items() if k != "revoked_at"), str(caught.exception))
+            self.assertIn("no such entry", str(caught.exception))
+
+    def test_badly_shaped_items_fail_before_any_network_access(self):
+        when = {"revoked_at": self.WHEN}
+        bad = [{}, dict(when), {"image": "nearaidev/app", **when},
+               {"image": "nearaidev/app", "digest": "sha256:abc", **when},
+               {"image": "nearaidev/app", "digest": D("A"), **when},
+               {"image": "nearaidev/app", "compose_file": self.FILE, "digest": D("a"), **when},
+               {"compose_file": self.FILE, "os_image": self.OS, **when},
+               {"compose_file": self.FILE}, {"compose_file": self.FILE, "revoked_at": "2026-01-03"},
+               {"compose_file": self.FILE, "revoked_at": "2026-01-03T00:00:00+00:00"},
+               {"compose_file": self.FILE, "revoked_at": "2026-13-03T00:00:00Z"},
+               {"compose_file": self.FILE, "revoked_at": 5}, {"compose_file": "XYZ", **when},
+               {"compose_file": self.FILE, "digest": D("a"), **when},
+               {"compose_file": self.FILE, "extra": 1, **when}, {"os_image": "", **when}, {"image": 1, "digest": D("a"), **when},
+               "text"]
+        for item in bad:
+            net = FakeNetwork()
+            with self.assertRaises(publish.Rejected, msg=repr(item)):
+                self.build(None, item, net=net)
+            self.assertEqual((net.calls, net.tag_listings), ([], []))
+        with self.assertRaises(publish.Rejected):
+            publish.build({**make_inputs(), "revoked": {"image": "x"}}, FakeNetwork(), None, T0)
+
+    def test_two_items_for_one_entry(self):
+        first = make_document(T0)
+        with self.assertRaises(publish.Rejected) as caught:
+            self.build(first, self.image_item(), self.image_item("2026-01-04T00:00:00Z"))
+        self.assertIn("revoked[1]", str(caught.exception))
+        document, _ = self.build(first, self.image_item(), self.image_item(name="docker.io/NearAIDev/App"))
+        self.assertEqual(document["images"]["nearaidev/app"][D("a")]["revoked_at"], self.WHEN)
+
+    def test_image_names_are_canonical(self):
+        first = make_document(T0)
+        document, _ = self.build(first, self.image_item(name="docker.io/NearAIDev/App:prod"))
+        self.assertEqual(document["images"]["nearaidev/app"][D("a")]["revoked_at"], self.WHEN)
+
+    def test_already_revoked_with_the_same_time_is_a_no_op(self):
+        first = make_document(T0)
+        second, _ = self.build(first, *self.all_items())
+        third, changed = self.build(second, *self.all_items(), published_at=T1 + (T1 - T0))
+        self.assertFalse(changed)
+        self.assertEqual(third, second)
+
+    def test_already_revoked_with_another_time_fails(self):
+        first = make_document(T0)
+        second, _ = self.build(first, self.image_item())
+        with self.assertRaises(publish.Rejected) as caught:
+            self.build(second, self.image_item("2026-01-05T00:00:00Z"))
+        self.assertIn(self.WHEN, str(caught.exception))
+        self.assertIn("cannot be changed", str(caught.exception))
+
+    def test_removing_the_item_keeps_the_published_revoked_at(self):
+        first = make_document(T0)
+        second, _ = self.build(first, *self.all_items())
+        third, changed = self.build(second)
+        self.assertFalse(changed)
+        self.assertEqual(third["images"]["nearaidev/app"][D("a")]["revoked_at"], self.WHEN)
+        self.assertEqual(third["compose_files"][self.FILE]["revoked_at"], self.WHEN)
+        self.assertEqual(third["os_images"][self.OS]["revoked_at"], self.WHEN)
+
+    def test_revoked_entry_is_not_derived_or_checked_again(self):
+        first = make_document(T0)
+        second, _ = self.build(first, self.image_item())
+        net = FakeNetwork()
+        net.attestations = {}
+        net.tag_rows = {}
+        net.calls.clear()
+        third, _ = self.build(second, self.image_item(), net=net)
+        self.assertEqual(third["images"], second["images"])
+        self.assertEqual((net.calls, net.tag_listings), ([], []))
+
+    def test_revoked_os_image_gains_no_shape_in_the_same_run(self):
+        first = make_document(T0)
+        inputs = self.inputs_with({"os_image": self.OS, "revoked_at": self.WHEN})
+        shape = json.loads(json.dumps(inputs["os_images"][0]["shapes"][0]))
+        shape["vm_config"]["vcpus"] = 9
+        inputs["os_images"][0]["shapes"].append(shape)
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            document, _ = publish.build(inputs, FakeNetwork(), first, T1)
+        self.assertEqual(len(document["os_images"][self.OS]["shapes"]), 1)
+        self.assertEqual(document["os_images"][self.OS]["revoked_at"], self.WHEN)
+        self.assertEqual(validate.check(text_of(document), first, inputs=make_inputs()), [])
+
+    def warnings_of(self, previous, *items, net=None):
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            self.build(previous, *items, net=net)
+        return [line for line in stderr.getvalue().splitlines() if line.startswith("warning:")]
+
+    def test_warning_when_a_compose_file_names_a_revoked_image(self):
+        first = make_document(T0)
+        net = FakeNetwork()
+        net.files["prod/three.yaml"] = f"image: nearaidev/app@{D('a')}\n".encode()
+        warnings = self.warnings_of(first, self.image_item(), net=net)
+        self.assertEqual(warnings, [f"warning: compose file prod/three.yaml still names "
+                                    f"nearaidev/app@{D('a')}, which has revoked_at {self.WHEN}"])
+        self.assertEqual(self.warnings_of(first, self.image_item()), [])  # no compose file names it
+
+    def test_warning_when_a_revoked_compose_file_is_still_present(self):
+        first = make_document(T0)
+        warnings = self.warnings_of(first, {"compose_file": self.FILE, "revoked_at": self.WHEN})
+        self.assertEqual(len(warnings), 1)
+        self.assertEqual(warnings[0], f"warning: compose file sha256:{self.FILE} has revoked_at {self.WHEN} and is "
+                                      "still present as prod/two.yaml")
+        net = FakeNetwork()
+        del net.files["prod/two.yaml"]
+        self.assertEqual(self.warnings_of(first, {"compose_file": self.FILE, "revoked_at": self.WHEN}, net=net), [])
+
+    def test_warning_does_not_fail_the_run(self):
+        directory = Path(os.environ.get("TMPDIR", "."))
+        inputs, out1, out2 = directory / "rinputs.json", directory / "rout1.json", directory / "rout2.json"
+        inputs.write_text(json.dumps(make_inputs()))
+        self.assertEqual(publish.main(["--inputs", str(inputs), "--published-at", "2026-01-02T22:00:00Z",
+                                       "--output", str(out1)], FakeNetwork()), 0)
+        inputs.write_text(json.dumps(self.inputs_with({"compose_file": self.FILE, "revoked_at": self.WHEN})))
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(publish.main(["--inputs", str(inputs), "--previous", str(out1), "--published-at",
+                                           "2026-01-03T22:00:00Z", "--output", str(out2)], FakeNetwork()), 0)
+            inputs.write_text(json.dumps(self.inputs_with({"compose_file": "9" * 64, "revoked_at": self.WHEN})))
+            self.assertEqual(publish.main(["--inputs", str(inputs), "--previous", str(out1), "--published-at",
+                                           "2026-01-03T22:00:00Z", "--output", str(out2)], FakeNetwork()), 1)
+        for path in (inputs, out1, out2):
+            path.unlink()
+
+    def test_shipped_inputs_have_an_empty_list(self):
+        inputs = json.loads((Path(__file__).resolve().parents[1] / "inputs/prod.json").read_text())
+        self.assertEqual(inputs["revoked"], [])
+
+
+class UpstreamListTest(unittest.TestCase):
+    """The hand-written upstream list holds third-party images only."""
+
+    def reject(self, *items, expect="inputs: upstream\\[0\\]"):
+        inputs = make_inputs()
+        inputs["upstream"] = list(items)
+        with self.assertRaisesRegex(publish.Rejected, expect):
+            make_document(inputs=inputs)
+        net = FakeNetwork()
+        with self.assertRaisesRegex(publish.Rejected, expect):
+            publish.build(inputs, net, None, T0)
+        self.assertEqual((net.calls, net.tag_listings), ([], []))  # refused before any network access
+
+    def test_our_images_are_refused_in_every_spelling(self):
+        for name in ("nearaidev/x", "docker.io/nearaidev/x", "ghcr.io/nearaidev/x", "GHCR.io/NearAIDev/X:v1",
+                     "index.docker.io/NEARAIDEV/x", "example.org/nearaidev/sub/x"):
+            with self.subTest(name=name):
+                self.reject({"name": name, "digest": D("7")}, expect="our images or a tracked image")
+
+    def test_a_tracked_image_is_refused(self):
+        for name in ("nearaidev/app", "docker.io/Nearaidev/App:prod"):
+            with self.subTest(name=name):
+                self.reject({"name": name, "digest": D("7")}, expect="through a tracked item or a compose file")
+        inputs = make_inputs()
+        inputs["images"].append({**inputs["images"][0], "name": "docker.io/library/tracked"})
+        inputs["upstream"] = [{"name": "tracked", "digest": D("7")}]
+        with self.assertRaisesRegex(publish.Rejected, "tracked image"):
+            publish.reject_upstream(inputs)
+
+    def test_a_malformed_item_is_refused(self):
+        for item in ("alpine", None, ["alpine", D("7")], {"name": "alpine"}, {"digest": D("7")},
+                     {"name": "alpine", "digest": D("7"), "upstream": True}, {"name": 5, "digest": D("7")},
+                     {"name": "", "digest": D("7")}, {"name": "alpine", "digest": 7},
+                     {"name": "alpine", "digest": "sha256:" + "7" * 63},
+                     {"name": "alpine", "digest": "sha256:" + "7" * 64 + "\n"},
+                     {"name": "alpine", "digest": "sha256:" + "A" * 64}, {"name": "alpine", "digest": "7" * 64}):
+            with self.subTest(item=item):
+                self.reject(item)
+
+    def test_the_list_must_be_a_list(self):
+        inputs = make_inputs()
+        inputs["upstream"] = {"name": "alpine", "digest": D("7")}
+        with self.assertRaisesRegex(publish.Rejected, "upstream must be a list"):
+            publish.reject_upstream(inputs)
+
+    def test_the_second_item_is_numbered(self):
+        self.reject({"name": "alpine", "digest": D("7")}, {"name": "nearaidev/x", "digest": D("7")},
+                    expect="inputs: upstream\\[1\\]")
+
+    def test_shipped_inputs_pass(self):
+        inputs = json.loads((Path(__file__).resolve().parents[1] / "inputs/prod.json").read_text())
+        self.assertEqual(len(inputs["upstream"]), 3)
+        publish.reject_upstream(inputs)
+
+    def test_a_third_party_item_is_listed(self):
+        inputs = make_inputs()
+        inputs["upstream"] = [{"name": "docker.io/library/Alpine:3", "digest": D("7")}]
+        self.assertEqual(make_document(inputs=inputs)["images"]["alpine"][D("7")]["upstream"], True)
+
+    def test_our_digest_named_by_a_compose_file_and_the_upstream_list_is_refused(self):
+        # The digest is one that a compose file also names. Without the check the upstream list would win and the
+        # image would be listed with no provenance check.
+        inputs = make_inputs()
+        inputs["upstream"] = [{"name": "nearaidev/engine", "digest": D("b")}]
+        net = FakeNetwork()
+        with self.assertRaisesRegex(publish.Rejected, "inputs: upstream\\[0\\]"):
+            make_document(net=net, inputs=inputs)
+
+
+class RevocationWindowTest(unittest.TestCase):
+    """A new revoked_at lies within 30 days of the run's published_at."""
+
+    FILE = hashlib.sha256(COMPOSE_NO_NEWLINE).hexdigest()
+
+    def build(self, previous, when, published_at=T1):
+        inputs = make_inputs()
+        inputs["revoked"] = [{"image": "nearaidev/app", "digest": D("a"), "revoked_at": when}]
+        return publish.build(inputs, FakeNetwork(), previous, published_at)[0]
+
+    def at(self, delta):
+        return publish.fmt(T1 + delta)
+
+    def test_the_window_is_thirty_days(self):
+        self.assertEqual(publish.REVOCATION_WINDOW, timedelta(days=30))
+
+    def test_far_times_are_refused(self):
+        first = make_document(T0)
+        for when in ("9999-01-01T00:00:00Z", "0001-01-01T00:00:00Z"):
+            with self.subTest(when=when):
+                with self.assertRaises(publish.Rejected) as caught:
+                    self.build(first, when)
+                message = str(caught.exception)
+                self.assertIn("nearaidev/app", message)
+                self.assertIn(when, message)
+                self.assertIn(self.at(-publish.REVOCATION_WINDOW), message)
+                self.assertIn(self.at(publish.REVOCATION_WINDOW), message)
+
+    def test_both_edges_are_accepted(self):
+        first = make_document(T0)
+        for delta in (-publish.REVOCATION_WINDOW, publish.REVOCATION_WINDOW):
+            with self.subTest(delta=delta):
+                when = self.at(delta)
+                self.assertEqual(self.build(first, when)["images"]["nearaidev/app"][D("a")]["revoked_at"], when)
+
+    def test_one_second_outside_either_edge_is_refused(self):
+        first = make_document(T0)
+        for delta in (-publish.REVOCATION_WINDOW - timedelta(seconds=1), publish.REVOCATION_WINDOW + timedelta(seconds=1)):
+            with self.subTest(delta=delta):
+                with self.assertRaisesRegex(publish.Rejected, "outside the allowed range"):
+                    self.build(first, self.at(delta))
+
+    def test_an_old_published_revocation_is_not_checked_again(self):
+        first = make_document(T0)
+        old = "2026-01-03T00:00:00Z"
+        second = self.build(first, old)
+        later = T1 + timedelta(days=400)
+        third = self.build(second, old, published_at=later)
+        self.assertEqual(third["images"], second["images"])
+        self.assertEqual(third["images"]["nearaidev/app"][D("a")]["revoked_at"], old)
+
+    def test_a_new_entry_revoked_in_its_own_run_is_checked(self):
+        with self.assertRaisesRegex(publish.Rejected, "outside the allowed range"):
+            self.build(None, "9999-01-01T00:00:00Z", published_at=T0)
+        self.assertEqual(self.build(None, "2026-01-02T22:00:00Z", published_at=T0)["images"]["nearaidev/app"]
+                         [D("a")]["revoked_at"], "2026-01-02T22:00:00Z")
+
+
+class CommentRuleTest(unittest.TestCase):
+    """A comment starts at a # that is the first character of the text or follows a space, tab, CR or LF."""
+
+    def names(self, text):
+        return {name for name, _ in publish.extract_images(text)}
+
+    def test_where_a_comment_starts(self):
+        a = D("a")
+        for label, text in (("start of text", f"# x/y@{a}"), ("after a space", f"k: v # x/y@{a}"),
+                            ("after a tab", f"k: v\t# x/y@{a}"), ("after a bare CR", f"k: v\r# x/y@{a}"),
+                            ("after CRLF", f"k: v\r\n# x/y@{a}"), ("after LF", f"k: v\n# x/y@{a}")):
+            with self.subTest(label):
+                self.assertEqual(publish.extract_images(text), set())
+
+    def test_where_it_does_not(self):
+        a = D("a")
+        for label, text in (("NBSP", "k: v\u00a0# x/y@" + a), ("line separator", "k: v\u2028# x/y@" + a),
+                            ("next line", "k: v\u0085# x/y@" + a), ("BOM", "\ufeff# x/y@" + a),
+                            ("letter", "image: name#frag@" + a), ("form feed", "k: v\f# x/y@" + a),
+                            ("vertical tab", "k: v\v# x/y@" + a)):
+            with self.subTest(label):
+                self.assertTrue(publish.extract_images(text), label)
+
+    def test_a_hash_after_a_letter_leaves_the_text_after_it_as_the_image_name(self):
+        self.assertEqual(publish.extract_images(f"image: name#frag@{D('a')}"), {("frag", D("a"))})
+
+    def test_a_comment_ends_at_a_bare_cr(self):
+        a, b = D("a"), D("b")
+        text = f"# x/commented@{a}\rimage: x/real@{b}\r"
+        self.assertEqual(publish.extract_images(text), {("x/real", b)})
+
+    def test_a_comment_ends_at_the_end_of_the_text(self):
+        self.assertEqual(publish.extract_images(f"image: x/y@{D('a')} # x/z@{D('b')}"), {("x/y", D("a"))})
+
+
+class TimeFormatTest(unittest.TestCase):
+    """revoked_at must be exactly YYYY-MM-DDTHH:MM:SSZ, though strptime alone accepts looser forms."""
+
+    def refused(self, when):
+        inputs = make_inputs()
+        inputs["revoked"] = [{"image": "nearaidev/app", "digest": D("a"), "revoked_at": when}]
+        with self.assertRaisesRegex(publish.Rejected, "RFC 3339 UTC time"):
+            publish.parse_revoked(inputs)
+
+    def test_loose_forms_are_refused(self):
+        for when in ("2026-1-2T3:4:5Z", "2026-01-02T22:00:00z", "2026-01-02T22:00:00+00:00", "2026-01-02T22:00:00Z\n",
+                     "2026-01-02T22:00:00.5Z", "2026-01-02T22:00:00.000Z", "2026-01-02 22:00:00Z", "2026-01-02",
+                     " 2026-01-02T22:00:00Z"):
+            with self.subTest(when=when):
+                self.refused(when)
+
+    def test_the_strict_form_is_accepted(self):
+        inputs = make_inputs()
+        inputs["revoked"] = [{"image": "nearaidev/app", "digest": D("a"), "revoked_at": "2026-01-02T22:00:00Z"}]
+        self.assertEqual(len(publish.parse_revoked(inputs)), 1)
+
+    def test_strptime_alone_would_accept_a_padded_less_time(self):
+        # Pins why TIME_SHAPE exists.
+        datetime.strptime("2026-1-2T3:4:5Z", publish.TIME_FORMAT)
+
+
+class CommentedReferenceWarningTest(unittest.TestCase):
+    """A reference that a comment hides is reported with a warning; nothing else changes."""
+
+    def run_with(self, *files):
+        net = FakeNetwork()
+        for path, text in files:
+            net.files[path] = text.encode()
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            document = make_document(net=net)
+        lines = [line for line in stderr.getvalue().splitlines() if "in a comment" in line]
+        return document, lines
+
+    def test_a_commented_out_reference_is_reported_and_not_listed(self):
+        document, lines = self.run_with(("prod/x.yaml", f"# image: other/old@{D('5')}\nimage: nginx@{D('c')}\n"))
+        self.assertEqual(lines, [f"warning: compose file prod/x.yaml: 1 image reference in a comment was not read: "
+                                 f"other/old@{D('5')}"])
+        self.assertNotIn("other/old", document["images"])
+
+    def test_no_warning_without_a_commented_reference(self):
+        _, lines = self.run_with(("prod/x.yaml", f"image: nginx@{D('c')} # a note\n"))
+        self.assertEqual(lines, [])
+
+    def test_a_reference_in_a_comment_and_outside_one_is_listed_and_not_reported(self):
+        document, lines = self.run_with(("prod/x.yaml", f"# image: other/new@{D('5')}\nimage: other/new@{D('5')}\n"))
+        self.assertEqual(lines, [])
+        self.assertIn(D("5"), document["images"]["other/new"])
+
+    def test_a_hash_inside_a_quoted_string_counts_as_a_comment_and_is_reported(self):
+        text = f'image: "${{UNSET_VAR+ #}}other/quoted@{D("6")}"\n'
+        self.assertEqual(publish.extract_images(text), set())
+        self.assertEqual(publish.commented_images(text), {("other/quoted", D("6"))})
+        document, lines = self.run_with(("prod/x.yaml", text))
+        self.assertEqual(len(lines), 1)
+        self.assertIn(f"other/quoted@{D('6')}", lines[0])
+        self.assertNotIn("other/quoted", document["images"])
+
+    def test_several_references_are_sorted_and_counted(self):
+        _, lines = self.run_with(("prod/x.yaml", f"# b/two@{D('2')}\n# a/one@{D('1')}\n"))
+        self.assertEqual(lines, [f"warning: compose file prod/x.yaml: 2 image references in a comment were not read: "
+                                 f"a/one@{D('1')}, b/two@{D('2')}"])
+
+
+class InputsShapeTest(unittest.TestCase):
+    """Checks of the inputs that run before any network access."""
+
+    def refused(self, inputs, expect):
+        net = FakeNetwork()
+        with self.assertRaisesRegex(publish.Rejected, expect):
+            publish.build(inputs, net, None, T0)
+        self.assertEqual((net.calls, net.tag_listings), ([], []))
+
+    def test_a_second_tracked_item_for_one_image_is_refused(self):
+        for name in ("nearaidev/app", "docker.io/NearAIDev/app", "index.docker.io/nearaidev/app:prod"):
+            with self.subTest(name=name):
+                inputs = make_inputs()
+                inputs["images"].append({**inputs["images"][0], "name": name})
+                self.refused(inputs, r"inputs: images\[1\] nearaidev/app: a second tracked item for this image")
+
+    def test_shipped_inputs_have_no_duplicate_tracked_image(self):
+        inputs = json.loads((Path(__file__).resolve().parents[1] / "inputs/prod.json").read_text())
+        self.assertEqual(len(inputs["images"]), 6)
+        publish.reject_duplicate_tracked(inputs)
+
+    def test_upstream_names_must_have_the_shape_of_an_image_name(self):
+        for name in (" nearaidev/x", "nearaidev /x", "alpine\u200b", "alpine\n", "al pine", "alpine\u00a0"):
+            with self.subTest(name=name):
+                inputs = make_inputs()
+                inputs["upstream"] = [{"name": name, "digest": D("7")}]
+                self.refused(inputs, r"inputs: upstream\[0\].*not a valid image name")
+
+    def test_the_image_name_shape_is_the_one_of_the_schema(self):
+        schema = json.loads((Path(__file__).resolve().parents[1] / "schema/golden-measurements.schema.json").read_text())
+        (pattern,) = schema["properties"]["images"]["patternProperties"]
+        self.assertEqual(pattern, "^" + publish.IMAGE_NAME.pattern + "$")
+
+    def test_upstream_is_optional(self):
+        inputs = make_inputs()
+        del inputs["upstream"]
+        document = make_document(inputs=inputs)
+        self.assertEqual(sorted(document["images"]), ["nearaidev/app", "nearaidev/engine", "nearaidev/other", "nginx"])
+        self.assertFalse(any(e.get("upstream") and n != "nginx" for n, d in document["images"].items() for e in d.values()))
+
+    def test_non_ascii_digits_in_a_time_are_refused(self):
+        for when in ("\uff12026-01-02T22:00:00Z", "2026-01-02T22:00:\uff10\uff10Z", "\u0662\u0660\u0662\u0666-01-02T22:00:00Z"):
+            with self.subTest(when=when):
+                inputs = make_inputs()
+                inputs["revoked"] = [{"image": "nearaidev/app", "digest": D("a"), "revoked_at": when}]
+                with self.assertRaisesRegex(publish.Rejected, "RFC 3339 UTC time"):
+                    publish.parse_revoked(inputs)
+
+    def test_the_schema_refuses_a_non_ascii_digit_in_a_time(self):
+        first = make_document(T0)
+        for field, where in (("valid_from", None), ("revoked_at", "2026-01-03T00:00:00Z")):
+            bad = clone(first)
+            entry = bad["images"]["nearaidev/app"][D("a")]
+            entry[field] = (where or entry["valid_from"]).replace("2026", "\uff12026")
+            with self.subTest(field=field):
+                self.assertTrue(validate.check(text_of(bad), None, inputs=make_inputs()))
 
 
 class CommandLineTest(unittest.TestCase):

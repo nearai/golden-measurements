@@ -226,6 +226,7 @@
       ]
     }
   ],
+  "revoked": [],
   "keys": {
     "kms_root_k256": "03612c94fef097909fdf3e1a3fc427e79943383f916490211d2fb76d80cb97948f",
     "accepted_mr_kms": [

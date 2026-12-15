@@ -56,18 +56,43 @@ both `publish.py` and `validate.py`).
    `compose_files.repo`, at the head commit of the branch `compose_files.ref` when the run starts, as the raw bytes of
    the file. The glob is matched segment by segment, so `*` never matches a `/`: only files directly in `prod/` match,
    not files in a subfolder. The recorded `commit` is that head commit;
-3. extracts every `image@sha256:<digest>` from those files (an image written as `${VAR:-image@sha256:<digest>}` or
-   `${VAR-image@sha256:<digest>}` is the default's image). An image whose name has a tracked item is verified exactly
-   like that item's tag digest, by the item's own rules only. Any other `nearaidev/*` image needs provenance from the
-   `compose_images.allowed` rules, and other images are written as `upstream: true`. The `upstream` list of the inputs
-   (`{"name": ..., "digest": ...}`) adds upstream digests explicitly; list there each upstream image that a CVM's boot
-   compose uses and that no compose file of the repository names;
+3. extracts every `image@sha256:<digest>` from those files, leaving out comments. A comment starts at a `#` that is
+   the first character of the text or directly follows a space, a tab, a CR or an LF, and runs up to (not including)
+   the next CR or LF, or the end of the text. A `#` directly after any other character (a letter, a digit,
+   punctuation, a non-breaking space, a byte-order mark) does not start one. The compose file itself is still hashed
+   and published as served. A `#` after a space or a tab counts as a comment start wherever it is, also inside a
+   quoted string or a block scalar; a reference after it gets no entry and no provenance or tag check, and the file is
+   covered by its hash. A run prints a `warning:` line for each compose file that has such references, and does not
+   fail. [reading.md](reading.md) section 4.1 gives verifiers the same rule, for listed compose files only. An image
+   written as `${VAR:-image@sha256:<digest>}` or `${VAR-image@sha256:<digest>}` is the default's image. An image whose
+   name has a tracked item is verified exactly like that item's tag digest, by the item's own rules only. Any other
+   `nearaidev/*` image needs provenance from the `compose_images.allowed` rules, and other images are written as
+   `upstream: true`. The `upstream` list of the inputs (`{"name": ..., "digest": ...}`) adds upstream digests
+   explicitly; list there each upstream image that a CVM's boot compose uses and that no compose file of the
+   repository names;
 4. adds the OS images and keys from the inputs (a `note` on an OS image is not published);
-5. merges the result into the previous file. A digest already present in the previous file is not looked at again.
+5. merges the result into the previous file, then sets `revoked_at` on the entries named in `revoked` (see
+   "Revoking an entry"). A digest already present in the previous file is not looked at again.
    An OS image hash already present keeps its entry as published; each shape of the inputs that the entry does not
    have yet (compared without the shape's own `valid_from`) is appended in inputs order with its own `valid_from`.
+   An entry that has a `revoked_at` gains no shape, including a shape that the same run would have added; the run
+   prints a warning.
    A published shape that the inputs no longer list stays. When `id`, `kind`, `archive` or `computed_with` of the
    inputs differ from the published entry, the published values are kept and a warning is printed.
+
+### Inputs
+
+| Key | Content |
+| --- | --- |
+| `environment`, `signing` | Copied into the file. |
+| `images` | Tracked images, one item per image name: `name`, `tag`, `source`, `allowed`, optional `build_env`, `reproducible`, `provenance_subject`, `optional`. |
+| `compose_images` | `allowed`: the provenance rules for other `nearaidev/*` images found in compose files. |
+| `image_tags` | `not_production`: tag patterns that do not count for the tag check. |
+| `upstream` | Optional. Upstream images listed by hand: exactly `name` and `digest`. A name with a `nearaidev` path segment, or the name of a tracked image, is refused: such an image must come through a tracked item or a compose file, where its provenance is checked. |
+| `compose_files` | `repo`, `ref` and `glob` of the compose files to hash and read. |
+| `os_images` | OS images: `hash`, `id`, `kind`, `archive`, `computed_with` and `shapes`. A `note` is not published. An entry whose hash is already published is kept as published and only gains the shapes it does not have yet, none if it has a `revoked_at` (step 5). |
+| `keys` | `kms_root_k256`, `app_ids` and `accepted_mr_kms`. Against a previous file, `kms_root_k256` and `app_ids` must equal the published ones, and new `accepted_mr_kms` values are appended to the published list. Any other change fails unless `publish.py` is run with `--allow-keys-change`, which then publishes `keys` as given. The Publish workflow does not pass that option. |
+| `revoked` | Optional list of entries to revoke (see "Revoking an entry"). |
 
 ### Tag check
 
@@ -80,6 +105,34 @@ the whole tag name). The shipped patterns are `staging`, `staging-*`, `latest`, 
 `test-*` and `*-test-*`. The key is required: inputs without it make the run fail. Upstream images and entries
 already in the previous file are not checked, and the tags of a repository are listed once per run. If Docker Hub
 cannot be read, the run fails. The error names the image, the digest, the tags found and where the digest came from.
+
+### Revoking an entry
+
+To stop accepting an entry, add an item to `revoked` in `inputs/prod.json` through a reviewed pull request, then run
+the Publish workflow by hand, or wait for the daily run. Each item names one entry and a time
+(`YYYY-MM-DDTHH:MM:SSZ`: ASCII digits, two-digit fields, upper-case `T` and `Z`, no fraction, no offset):
+
+```
+{"image": "nearaidev/x", "digest": "sha256:<64 hex>", "revoked_at": "2026-01-02T22:00:00Z"}
+{"compose_file": "<sha256 of the file>", "revoked_at": "2026-01-02T22:00:00Z"}
+{"os_image": "<hash key in os_images>", "revoked_at": "2026-01-02T22:00:00Z"}
+```
+
+The run adds `revoked_at` to that entry and changes nothing else of it. It fails when an item names an entry that is
+not in the file being built, has another shape (none or several of `image`, `compose_file` and `os_image`, a missing
+`digest`, a bad time, unknown keys), or names an entry twice with different times, or when the entry already has a
+different `revoked_at`. An item for an entry that already has the same `revoked_at` changes nothing. An entry can be
+revoked in the run that adds it.
+
+A new `revoked_at` must lie within 30 days of the run's `published_at`, before or after (`REVOCATION_WINDOW` in
+`scripts/publish.py`); the run fails otherwise and names the item, the time and the allowed range. The window is not
+checked for an entry that already has the same `revoked_at`, so an old item may stay in the list for years. A run
+whose only change is a new `revoked_at` cuts a release.
+
+Revocation cannot be undone or corrected: a published `revoked_at` stays, and removing the item later does not remove
+it. A wrong time that passed the window cannot be fixed afterwards, so check the time before the pull request is
+merged. The item may stay in the list. A run prints a `warning:` line when a compose file in the source still names an
+image that has a `revoked_at`, or itself has one, also when that time is still in the future; it does not fail.
 
 ### No pins
 
@@ -125,7 +178,9 @@ content changed. Every release is created as the repository's latest release.
 The release notes give the number of added entries per map and then list each added entry, sorted: images as
 `name@sha256:<digest>` with `commit <40-hex>` or `upstream`, compose files as `path sha256:<hash> commit <40-hex>`,
 OS images as `id <hash>`. A list "OS image shapes" follows with one line per shape appended to an OS image entry
-that already existed, as `id <hash> vcpus <n> memory_bytes <n> gpus <n>`.
+that already existed, as `id <hash> vcpus <n> memory_bytes <n> gpus <n>`. A list "Revoked" gives each entry that
+has a `revoked_at` now and had none in the previous file, whether or not the entry is new in this release, as its path
+in the file (for example `images[name][sha256:<digest>]`) and the time.
 
 The release tag is `prod-YYYY-MM-DD`, or `prod-YYYY-MM-DD.N` for a further release on the same day, and points at
 the `main` commit that was run. Only tags of this form are used to find the previous release. A tag name that an

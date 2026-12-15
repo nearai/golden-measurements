@@ -14,7 +14,7 @@ import sys
 
 def parse(tags, prefix: str) -> list[tuple[str, int, str]]:
     """The release tags among tags as (date, suffix, tag), oldest first."""
-    pattern = re.compile(re.escape(prefix) + r"(\d{4}-\d{2}-\d{2})(?:\.(\d+))?")
+    pattern = re.compile(re.escape(prefix) + r"([0-9]{4}-[0-9]{2}-[0-9]{2})(?:\.([0-9]+))?")
     found = [(m[1], int(m[2] or 0), tag) for tag in tags if (m := pattern.fullmatch(tag.strip()))]
     return sorted(found)
 

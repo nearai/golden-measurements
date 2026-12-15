@@ -128,6 +128,24 @@ without `library/`), and no tag. Two examples:
   value. The image is the default value. It is looked up as
   `images["nearaidev/compose-manager-otelcol"]["sha256:<digest>"]`.
 
+For a compose file whose SHA-256 is listed in `compose_files` (section 6.2 step 9), leave out comments before you
+extract references. A comment starts at a `#` that is the first character of the text or directly follows a space, a
+tab, a CR or an LF, and runs up to (not including) the next CR or LF, or the end of the text. Apply exactly this text
+rule, not the idea of a comment of a YAML parser: the builder of this file reads compose files in this way, so a
+reference that is only in a comment has no entry.
+
+For any other compose text, in particular the boot compose of section 6.1 step 3 and section 6.2 step 3, extract
+references from the whole text, comments included. That text is not approved by its hash, so nothing in it may be
+skipped.
+
+- Nothing else is a comment. A `#` directly after any other character (a letter, a digit, punctuation, a
+  non-breaking space, a byte-order mark) does not start one.
+- Known limit: a `#` after a space or a tab counts as a comment start wherever it is, also inside a quoted string or a
+  block scalar. A reference after it gets no `images` lookup and no check; the compose file is covered by its SHA-256,
+  as an image built inside the VM is (section 8). A verifier that wants the stricter reading can extract from the
+  whole text of the listed file instead: it then also requires an entry for every reference in a comment, and rejects
+  the file when one has none.
+
 An entry for an image that is built from a `nearai` repository:
 
 ```json
@@ -378,8 +396,8 @@ Every field below is under `gateway_attestation.info`, written here as `info`.
    matches, the VM is not in the file.
 3. **Boot compose.** `info.tcb_info.app_compose` is a JSON string. Its `docker_compose_file` field is the compose
    text that the VM started with. (`sha256` of the `app_compose` string equals `info.compose_hash`.) Extract every
-   `image@sha256:<digest>` from `docker_compose_file`, normalise each name (section 4.1), and look up
-   `images[name][digest]`. Every image must be found and accepted.
+   `image@sha256:<digest>` from the whole text of `docker_compose_file`, comments included (section 4.1), normalise
+   each name, and look up `images[name][digest]`. Every image must be found and accepted.
 4. **Keys.** Compare `info.app_id` with `keys.app_ids.cloud_api`. Find the event with `event` equal to `mr-kms` in
    `info.tcb_info.event_log`. Its `event_payload` is the KMS measurement. It must be in `keys.accepted_mr_kms`.
 
@@ -410,7 +428,8 @@ Repeat these steps for every item of `model_attestations`. Every field below is 
    repository this is `https://raw.githubusercontent.com/<owner>/<name>/<commit>/<path>`. Compute its SHA-256. It
    must equal `file_sha256`. This shows that the hash is the hash of the content of that public commit.
 9. **Images of the compose file.** Extract every `image@sha256:<digest>` from the file of step 8 (or from the
-   copy you trust), normalise the names, and look up each in `images`. Every image must be found and accepted.
+   copy you trust), with comments left out (section 4.1), normalise the names, and look up each in `images`. Every
+   image must be found and accepted.
    An image that the compose file builds inside the VM has no digest; see section 8.
 
 ### What the file does not answer
@@ -429,6 +448,8 @@ These checks stay with the verifier. The file has no lookup for them:
 - **Event log replay.** Replay each `event_log` to the `rtmr3` register of its quote and compare. The `app_id`, the
   `mr-kms` event, the `os-image-hash` event and the compose hash that you read in `info` are trusted only after
   this replay.
+- **References inside a comment of a listed compose file.** By the rule of section 4.1 they are not looked up, so
+  they have no `images` entry.
 - **Whether the compose file serves the model you asked for**, and what its weights revisions are. The file pins
   the compose file's bytes, which include such settings, but this guide does not parse them.
 
