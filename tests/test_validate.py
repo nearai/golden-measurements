@@ -44,6 +44,45 @@ class SchemaTest(unittest.TestCase):
             document["images"][name] = {D("a"): document["images"]["nearaidev/app"][D("a")]}
             self.assertTrue(any("not canonical" in problem for problem in problems(document)), name)
 
+    def test_sev_snp_shape_accepted_and_mixed_or_malformed_rejected(self):
+        snp_shape = {
+            "measurement": "a" * 96,
+            "vm_config": {
+                "vcpus": 192,
+                "memory_bytes": 1288490188800,
+                "qemu": "10.2.1",
+                "gpus": 8,
+                "nvswitches": 0,
+                "pci_hole64_size": 8796093022208,
+                "hotplug_off": True,
+                "hugepages": False,
+                "vcpu_type": "EPYC-v4",
+                "guest_features": 1,
+            },
+        }
+        document = make_document()
+        document["os_images"]["9" * 64] = {
+            "id": "os:dstack-0.6.8",
+            "kind": "inference",
+            "archive": "https://example.org/mr.tar.gz",
+            "computed_with": "dstack-mr v0.6.8",
+            "shapes": [snp_shape],
+            "valid_from": "2026-01-03T02:00:00Z",
+        }
+        self.assertEqual(problems(document), [])
+
+        bad_len = clone(document)
+        bad_len["os_images"]["9" * 64]["shapes"][0]["measurement"] = "a" * 64
+        self.assertTrue(problems(bad_len))
+
+        mixed = clone(document)
+        mixed["os_images"]["9" * 64]["shapes"][0]["mrtd"] = "b" * 96
+        self.assertTrue(problems(mixed))
+
+        bad_gf = clone(document)
+        bad_gf["os_images"]["9" * 64]["shapes"][0]["vm_config"]["guest_features"] = 0
+        self.assertTrue(problems(bad_gf))
+
 
 class AppendOnlyTest(unittest.TestCase):
     def setUp(self):
