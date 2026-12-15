@@ -37,6 +37,6 @@ sha256sum -c SHA256SUMS && cosign verify-blob golden-measurements.json \
 ## Tests
 
 ```
-python -m pip install -r requirements.txt
+python -m pip install --require-hashes --only-binary=:all: -r requirements.txt
 python -m unittest discover -s tests
 ```

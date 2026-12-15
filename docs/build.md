@@ -149,7 +149,7 @@ values published so far.
 ## Running locally
 
 ```
-python -m pip install -r requirements.txt
+python -m pip install --require-hashes --only-binary=:all: -r requirements.txt
 GH_TOKEN=<token> python scripts/publish.py --inputs inputs/prod.json --output out/golden-measurements.json
 python scripts/validate.py out/golden-measurements.json
 # with a previous file:
@@ -159,6 +159,17 @@ python scripts/validate.py out/golden-measurements.json --previous prev.json
 
 `publish.py` exits 3 when nothing changed against the previous file (the output keeps its `published_at`).
 It needs the `gh` command and a token that can read public attestations. Tests: `python -m unittest discover -s tests`.
+
+## Updating Python dependencies
+
+Edit `requirements.in` to change a direct dependency. Regenerate `requirements.txt` with uv and review the
+versions and hashes. Use `--upgrade-package NAME` for a targeted update of a transitive dependency.
+
+```
+uv pip compile --python-version 3.12 --universal --generate-hashes --only-binary :all: --no-annotate requirements.in -o requirements.txt
+```
+
+Run the install and test commands above in a fresh Python 3.12 environment before committing the changes.
 
 ## Workflows
 
@@ -171,9 +182,11 @@ It needs the `gh` command and a token that can read public attestations. Tests: 
 
 `publish.yml` runs daily at 22:00 UTC and on manual dispatch (a reason is required), and only from `main`. It does
 nothing unless the repository variable `GOLDEN_RELEASES` is `true`; unset, every run is skipped. A run finds the
-previous release (the highest `prod-*` tag among all published releases, by date and then numeric suffix),
-downloads it and verifies it with cosign, builds the file against it, validates it, and cuts a release only when the
-content changed. Every release is created as the repository's latest release.
+previous release (the highest `prod-*` tag among all published releases, by date and then numeric suffix)
+and verifies its signature with cosign. A read-only job installs the locked dependencies, builds and validates the
+file and prepares the release notes. When the content changes, a separate job checks the file's SHA-256 digest
+against the build output and checks that the previous release tag is unchanged before signing and publishing.
+If another release has appeared, rerun the full workflow to build against it.
 
 The release notes give the number of added entries per map and then list each added entry, sorted: images as
 `name@sha256:<digest>` with `commit <40-hex>` or `upstream`, compose files as `path sha256:<hash> commit <40-hex>`,
