@@ -87,7 +87,7 @@ both `publish.py` and `validate.py`).
 | `environment`, `signing` | Copied into the file. |
 | `images` | Tracked images, one item per image name: `name`, `tag`, `source`, `allowed`, optional `build_env`, `reproducible`, `provenance_subject`, `optional`. |
 | `compose_images` | `allowed`: the provenance rules for other `nearaidev/*` images found in compose files. |
-| `image_tags` | `not_production`: tag patterns that do not count for the tag check. |
+| `image_tags` | `production` maps each canonical image name to its allowed release tag patterns. |
 | `upstream` | Optional. Upstream images listed by hand: exactly `name` and `digest`. A name with a `nearaidev` path segment, or the name of a tracked image, is refused: such an image must come through a tracked item or a compose file, where its provenance is checked. |
 | `compose_files` | `repo`, `ref` and `glob` of the compose files to hash and read. |
 | `os_images` | OS images: `hash`, `id`, `kind`, `archive`, `computed_with` and `shapes`. A `note` is not published. An entry whose hash is already published is kept as published and only gains the shapes it does not have yet, none if it has a `revoked_at` (step 5). |
@@ -96,15 +96,17 @@ both `publish.py` and `validate.py`).
 
 ### Tag check
 
-Every `nearaidev/*` image entry that a run adds, and that is not upstream, must carry at least one production or
-release tag on Docker Hub, or the run fails. The check applies to an entry reached through a tracked tag and to an
-entry found in a compose file alike. A tag counts when it points at the digest directly, or lists it as a platform
-image of its index; for an entry with a `provenance_subject`, a tag on the subject digest counts too. A tag does not
-qualify when it matches a pattern of `image_tags.not_production` in `inputs/prod.json` (shell-style, matched against
-the whole tag name). The shipped patterns are `staging`, `staging-*`, `latest`, `dev`, `dev-*`, `temp-*`, `feat-*`,
-`test-*` and `*-test-*`. The key is required: inputs without it make the run fail. Upstream images and entries
-already in the previous file are not checked, and the tags of a repository are listed once per run. If Docker Hub
-cannot be read, the run fails. The error names the image, the digest, the tags found and where the digest came from.
+Each new `nearaidev/*` image digest must have at least one production or release tag. This applies to tracked
+images and images found in Compose files. A tag counts if it points to the digest, an index containing it, or
+the entry's `provenance_subject`.
+
+`image_tags.production` in `inputs/prod.json` lists the allowed tag formats for each image. The entire tag must
+match one of that image's case-sensitive Python regular expressions. Add a rule when introducing an image or
+a new release tag format. A missing rule or invalid pattern stops publication. The provenance check still applies.
+
+The publisher skips upstream images and previously published entries. It reads tags once per repository per
+run. If the registry cannot be read, the run fails. If no tag qualifies, the error includes the image, digest,
+tags found and where the digest came from.
 
 ### Revoking an entry
 
