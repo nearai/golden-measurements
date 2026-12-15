@@ -365,13 +365,27 @@ class ProductionTagTest(unittest.TestCase):
         self.assertEqual(net.calls.count(("nearaidev/engine", D("e"))), 1)
         self.assertEqual(net.tag_listings.count("nearaidev/engine"), 1)
 
-    def test_missing_image_tags_key_rejects(self):
-        for change in (lambda i: i.pop("image_tags"), lambda i: i["image_tags"].pop("not_production"),
-                       lambda i: i["image_tags"].update(not_production="staging")):
+    def test_missing_or_invalid_tag_rules_reject(self):
+        inputs = make_inputs()
+        del inputs["image_tags"]
+        with self.assertRaisesRegex(publish.Rejected, "image_tags.production"):
+            make_document(inputs=inputs)
+        for policy in (None, [], {}, {"not_production": ["test"]}, {"production": {}}, {"production": "prod"}):
             inputs = make_inputs()
-            change(inputs)
-            with self.assertRaisesRegex(publish.Rejected, "image_tags.not_production"):
+            inputs["image_tags"] = policy
+            with self.subTest(policy=policy), self.assertRaisesRegex(publish.Rejected, "image_tags.production"):
                 make_document(inputs=inputs)
+        for rules in ([], "prod", [None], [""], [" "], ["("]):
+            inputs = make_inputs()
+            inputs["image_tags"]["production"]["nearaidev/app"] = rules
+            with self.subTest(rules=rules), self.assertRaisesRegex(publish.Rejected, "image_tags.production"):
+                make_document(inputs=inputs)
+
+    def test_compose_image_needs_its_own_rule(self):
+        inputs = make_inputs()
+        del inputs["image_tags"]["production"]["nearaidev/engine"]
+        with self.assertRaisesRegex(publish.Rejected, "no image_tags.production rule for nearaidev/engine"):
+            make_document(inputs=inputs)
 
     def test_registry_failure_is_unavailable(self):
         net = FakeNetwork()
@@ -379,20 +393,26 @@ class ProductionTagTest(unittest.TestCase):
         with self.assertRaises(publish.Unavailable):
             make_document(net=net)
 
-    def test_pattern_matches_whole_tag(self):
-        self.assertEqual(publish.production_tags(
-            ["staging", "staging-1", "latest", "prod", "prod-1", "v1", "mystaging", "latest2"],
-            ["staging", "staging-*", "latest"]), ["prod", "prod-1", "v1", "mystaging", "latest2"])
-
-    def test_shipped_inputs_hold_the_patterns(self):
+    def test_shipped_rules_match_whole_tags_for_each_image(self):
         inputs = json.loads((Path(__file__).resolve().parents[1] / "inputs/prod.json").read_text())
-        self.assertEqual(inputs["image_tags"]["not_production"],
-                         ["staging", "staging-*", "latest", "dev", "dev-*", "temp-*", "feat-*", "test-*", "*-test-*"])
-        self.assertEqual(publish.not_production_patterns(inputs), inputs["image_tags"]["not_production"])
-        for tag in ("dev", "dev-1", "temp-x", "feat-x", "test-1", "a-test-1", "latest"):
-            self.assertEqual(publish.production_tags([tag], inputs["image_tags"]["not_production"]), [])
-        for tag in ("prod", "prod-20261211-278b6ba", "v0.34.0", "testing", "attest", "devel"):
-            self.assertEqual(publish.production_tags([tag], inputs["image_tags"]["not_production"]), [tag])
+        rules = publish.production_patterns(inputs)
+        examples = {item["name"]: ["prod", "prod-20261211-278b6ba"] for item in inputs["images"]}
+        examples["nearaidev/vllm"] = ["v0.34.0-dsv41-r14", "v0.34.0-pd-router-r2"]
+        examples["nearaidev/sglang"] = ["glm53-hicache-w4afp8-v12", "v0.5.23-secure-r2"]
+        for image, accepted in examples.items():
+            for tag in accepted:
+                publish.require_production_tag([row(tag, D("a"))], image, D("a"), {}, rules[image], "test")
+            for tag in ("testing", "devel", "attest", "latest", "staging", "prod-test", "preprod", "PROD",
+                        "dev", "dev-1", "temp-x", "feat-x", "test-1", "a-test-1", "staging-1",
+                        "prod-20261211-278b6ba-test", "v0.34.0-test-r14", "v0.34.0-dsv41-r14-dev"):
+                with self.subTest(image=image, tag=tag), self.assertRaises(publish.Rejected):
+                    publish.require_production_tag([row(tag, D("a"))], image, D("a"), {}, rules[image], "test")
+
+    def test_release_tag_for_another_image_rejects(self):
+        net = FakeNetwork()
+        net.tag_rows["nearaidev/other"] = [row("prod", D("d"))]
+        with self.assertRaisesRegex(publish.Rejected, "no production or release tag"):
+            make_document(net=net)
 
 
 class ListTagsTest(unittest.TestCase):
