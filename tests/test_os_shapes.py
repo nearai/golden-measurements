@@ -175,6 +175,18 @@ class ValidateShapesTest(unittest.TestCase):
         self.shapes()[1]["valid_from"] = "2026-01-06"
         self.assertTrue(problems(self.new))
 
+    def test_appended_sev_snp_shape_valid(self):
+        snp = {
+            "measurement": "d" * 96,
+            "vm_config": {
+                "vcpus": 192, "memory_bytes": 1288490188800, "qemu": "10.2.1",
+                "gpus": 8, "vcpu_type": "EPYC-v4", "guest_features": 1,
+            },
+            "valid_from": self.expected,
+        }
+        self.shapes().append(snp)
+        self.assertEqual(problems(self.new, self.old), [])
+
 
 if __name__ == "__main__":
     unittest.main()

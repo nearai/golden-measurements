@@ -224,6 +224,30 @@
           }
         }
       ]
+    },
+    {
+      "hash": "c85866a6d545383b7dfd3d8b87196b441a6db420074e7d63ba67bf1b8025785b",
+      "id": "os:dstack-0.6.8",
+      "kind": "inference",
+      "archive": "https://github.com/nearai/dstack-images/releases/download/os-image-mr/mr_c85866a6d545383b7dfd3d8b87196b441a6db420074e7d63ba67bf1b8025785b.tar.gz",
+      "computed_with": "dstack-mr v0.6.8",
+      "shapes": [
+        {
+          "measurement": "88eb78db63abd0a11b69563da09dd4e9088a73a4c80a6661aae04061c9e7d57f88723640bc6246583c80859f1ff5778e",
+          "vm_config": {
+            "vcpus": 192,
+            "memory_bytes": 1288490188800,
+            "qemu": "10.2.1",
+            "gpus": 8,
+            "nvswitches": 0,
+            "pci_hole64_size": 8796093022208,
+            "hotplug_off": true,
+            "hugepages": false,
+            "vcpu_type": "EPYC-v4",
+            "guest_features": 1
+          }
+        }
+      ]
     }
   ],
   "revoked": [],

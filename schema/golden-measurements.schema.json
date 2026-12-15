@@ -114,33 +114,50 @@
         "revoked_at": {"$ref": "#/$defs/time"}
       }
     },
-    "shape": {
+    "vm_config": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["mrtd", "rtmr0", "rtmr1", "rtmr2"],
+      "required": ["vcpus", "memory_bytes", "qemu", "gpus"],
       "properties": {
-        "vm_config": {
+        "vcpus": {"type": "integer", "minimum": 1},
+        "memory_bytes": {"type": "integer", "minimum": 1},
+        "qemu": {"type": "string"},
+        "gpus": {"type": "integer", "minimum": 0},
+        "nvswitches": {"type": "integer", "minimum": 0},
+        "pci_hole64_size": {"type": "integer", "minimum": 0},
+        "hotplug_off": {"type": "boolean"},
+        "hugepages": {"type": "boolean"},
+        "ovmf_variant": {"type": "string"},
+        "vcpu_type": {"type": "string", "minLength": 1},
+        "guest_features": {"type": "integer", "minimum": 1}
+      }
+    },
+    "shape": {
+      "oneOf": [
+        {
           "type": "object",
           "additionalProperties": false,
-          "required": ["vcpus", "memory_bytes", "qemu", "gpus"],
+          "required": ["mrtd", "rtmr0", "rtmr1", "rtmr2"],
           "properties": {
-            "vcpus": {"type": "integer", "minimum": 1},
-            "memory_bytes": {"type": "integer", "minimum": 1},
-            "qemu": {"type": "string"},
-            "gpus": {"type": "integer", "minimum": 0},
-            "nvswitches": {"type": "integer", "minimum": 0},
-            "pci_hole64_size": {"type": "integer", "minimum": 0},
-            "hotplug_off": {"type": "boolean"},
-            "hugepages": {"type": "boolean"},
-            "ovmf_variant": {"type": "string"}
+            "vm_config": {"$ref": "#/$defs/vm_config"},
+            "mrtd": {"type": "string", "pattern": "^[0-9a-f]{96}$"},
+            "rtmr0": {"type": "string", "pattern": "^[0-9a-f]{96}$"},
+            "rtmr1": {"type": "string", "pattern": "^[0-9a-f]{96}$"},
+            "rtmr2": {"type": "string", "pattern": "^[0-9a-f]{96}$"},
+            "valid_from": {"$ref": "#/$defs/time"}
           }
         },
-        "mrtd": {"type": "string", "pattern": "^[0-9a-f]{96}$"},
-        "rtmr0": {"type": "string", "pattern": "^[0-9a-f]{96}$"},
-        "rtmr1": {"type": "string", "pattern": "^[0-9a-f]{96}$"},
-        "rtmr2": {"type": "string", "pattern": "^[0-9a-f]{96}$"},
-        "valid_from": {"$ref": "#/$defs/time"}
-      }
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["measurement"],
+          "properties": {
+            "vm_config": {"$ref": "#/$defs/vm_config"},
+            "measurement": {"type": "string", "pattern": "^[0-9a-f]{96}$"},
+            "valid_from": {"$ref": "#/$defs/time"}
+          }
+        }
+      ]
     }
   }
 }

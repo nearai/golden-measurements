@@ -4,9 +4,9 @@ This guide is for an engineer who builds a verifier. You have the golden measure
 report from a confidential VM, and you want to decide whether that VM runs approved code. The guide explains what
 the file contains, how to check that you have the right file, and how to use it together with a report.
 
-A confidential VM here is a virtual machine whose memory is protected by Intel TDX (a hardware feature that
-isolates a VM from its host) and which can produce a signed attestation report about what it booted and what it
-runs.
+A confidential VM here is a virtual machine whose memory is protected by Intel TDX or AMD SEV-SNP (hardware
+features that isolate a VM from its host) and which can produce a signed attestation report about what it booted
+and what it runs.
 
 ## 1. What the file is
 
@@ -256,15 +256,17 @@ to an entry. Example, shortened to one shape:
 | `valid_from` | string | The time from which the entry counts. |
 | `revoked_at` | string | The time from which the entry no longer counts. It ends every shape of the entry. |
 
-Each item of `shapes`:
+Each item of `shapes` represents either an Intel TDX shape (`mrtd`, `rtmr0`, `rtmr1`, `rtmr2`) or an AMD SEV-SNP
+shape (`measurement`):
 
 | Field | Type | Meaning |
 | --- | --- | --- |
-| `mrtd` | string | 96 hex characters. The expected value of the `mrtd` register, the TDX measurement of the initial VM contents. |
-| `rtmr0` | string | 96 hex characters. The expected value of the runtime measurement register RTMR0. |
-| `rtmr1` | string | 96 hex characters. The expected value of the runtime measurement register RTMR1. |
-| `rtmr2` | string | 96 hex characters. The expected value of the runtime measurement register RTMR2. |
-| `vm_config` | object | The VM shape the four registers were computed for. Optional in the schema, present in every item of the newest release. |
+| `mrtd` | string | Intel TDX only. 96 hex characters. The expected value of the `mrtd` register, the TDX measurement of the initial VM contents. |
+| `rtmr0` | string | Intel TDX only. 96 hex characters. The expected value of the runtime measurement register RTMR0. |
+| `rtmr1` | string | Intel TDX only. 96 hex characters. The expected value of the runtime measurement register RTMR1. |
+| `rtmr2` | string | Intel TDX only. 96 hex characters. The expected value of the runtime measurement register RTMR2. |
+| `measurement` | string | AMD SEV-SNP only. 96 hex characters. The expected 48-byte SEV-SNP launch digest (`MEASUREMENT`). |
+| `vm_config` | object | The VM shape the measurements were computed for. Optional in the schema, present in every item of the newest release. |
 | `valid_from` | string | Optional. Present only on a shape that was added after the entry was first published; see section 5. |
 
 The keys of `vm_config`:
@@ -280,6 +282,8 @@ The keys of `vm_config`:
 | `hotplug_off` | boolean | Whether PCI hot-plug is off. Optional. |
 | `hugepages` | boolean | Whether huge pages back the VM memory. Optional. |
 | `ovmf_variant` | string | The firmware (OVMF) variant. Optional. |
+| `vcpu_type` | string | AMD SEV-SNP virtual CPU model (for example `EPYC-v4`) used to compute VMSA pages. Optional. |
+| `guest_features` | integer | AMD SEV-SNP `SEV_FEATURES` bitmask committed in the VMSA (for example `1` for `SNPActive`). Optional. |
 
 `rtmr3` is not in the file. It depends on the application that runs in the VM, and a verifier checks it by
 replaying the event log (section 6).
