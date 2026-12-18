@@ -2,7 +2,8 @@
 
 `schema_version: 1` is one JSON file with three append-only maps of build and hardware facts (`images`,
 `compose_files`, `os_images`) and a `keys` block. This document describes how the file is built, validated and
-released. How to use the file is in [reading.md](reading.md).
+released. How to use the file in a verifier is in [reading.md](reading.md), and how to review a new release is in
+[reviewing.md](reviewing.md).
 
 | Map | Key | Entry |
 | --- | --- | --- |
