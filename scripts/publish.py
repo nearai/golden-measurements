@@ -262,12 +262,23 @@ def glob_match(path: str, pattern: str) -> bool:
     return len(parts) == len(wanted) and all(fnmatch.fnmatchcase(a, b) for a, b in zip(parts, wanted))
 
 
-def not_production_patterns(inputs: dict) -> list[str]:
-    """The tag patterns that do not mark a production build, from inputs image_tags.not_production."""
-    patterns = (inputs.get("image_tags") or {}).get("not_production")
-    if not isinstance(patterns, list) or not all(isinstance(p, str) and p for p in patterns):
-        raise Rejected("inputs: image_tags.not_production must be a list of tag patterns")
-    return patterns
+def production_patterns(inputs: dict) -> dict[str, list[re.Pattern[str]]]:
+    """Compile the production tag rules for each image before collecting any measurements."""
+    policy = inputs.get("image_tags")
+    allowed = policy.get("production") if isinstance(policy, dict) else None
+    if not isinstance(allowed, dict) or not allowed:
+        raise Rejected("inputs: image_tags.production must map image names to tag patterns")
+    compiled = {}
+    for image, patterns in allowed.items():
+        if not IMAGE_NAME.fullmatch(image) or canonical_name(image) != image:
+            raise Rejected(f"inputs: image_tags.production needs a canonical image name: {image!r}")
+        if not isinstance(patterns, list) or not patterns or not all(isinstance(p, str) and p.strip() for p in patterns):
+            raise Rejected(f"inputs: image_tags.production[{image}] needs a non-empty list of tag patterns")
+        try:
+            compiled[image] = [re.compile(pattern) for pattern in patterns]
+        except (re.error, OverflowError) as error:
+            raise Rejected(f"inputs: image_tags.production[{image}]: {error}") from None
+    return compiled
 
 
 def tags_of(rows: list[dict], digests: set[str]) -> list[str]:
@@ -276,19 +287,14 @@ def tags_of(rows: list[dict], digests: set[str]) -> list[str]:
                    and (row["digest"] in digests or digests.intersection(row["images"]))})
 
 
-def production_tags(tags: list[str], patterns: list[str]) -> list[str]:
-    """The tags that match none of the not-production patterns (whole tag name, shell-style)."""
-    return [tag for tag in tags if not any(fnmatch.fnmatchcase(tag, pattern) for pattern in patterns)]
-
-
-def require_production_tag(rows: list[dict], image: str, digest: str, entry: dict, patterns: list[str],
-                           origin: str) -> None:
+def require_production_tag(rows: list[dict], image: str, digest: str, entry: dict,
+                           patterns: list[re.Pattern[str]], origin: str) -> None:
     """Reject a nearaidev image entry whose digest has no production or release tag.
 
     The tags of the digest, and of the entry's provenance_subject when it has one, are looked at."""
     digests = {digest, entry["provenance_subject"]} if entry.get("provenance_subject") else {digest}
     tags = tags_of(rows, digests)
-    if not production_tags(tags, patterns):
+    if not any(pattern.fullmatch(tag) for tag in tags for pattern in patterns):
         raise Rejected(f"{image}@{digest}: no production or release tag on Docker Hub (tags found: "
                        f"{', '.join(tags) if tags else 'none'}; from {origin})")
 
@@ -343,7 +349,7 @@ def collect(inputs: dict, net, previous: dict) -> dict:
     reject_pins(inputs)
     reject_duplicate_tracked(inputs)
     reject_upstream(inputs)
-    patterns = not_production_patterns(inputs)
+    patterns = production_patterns(inputs)
     listings: dict[str, list[dict]] = {}
     known = {(n, d) for n, ds in previous.get("images", {}).items() for d in ds}
     default_allowed = inputs["compose_images"]["allowed"]
@@ -357,9 +363,11 @@ def collect(inputs: dict, net, previous: dict) -> dict:
             return
         entry = entry_factory()
         if name.startswith("nearaidev/") and not entry.get("upstream"):
+            if name not in patterns:
+                raise Rejected(f"inputs: no image_tags.production rule for {name} (from {origin})")
             if name not in listings:  # one tag listing per repository, only for a repository that gains an entry
                 listings[name] = net.list_tags(name)
-            require_production_tag(listings[name], name, digest, entry, patterns, origin)
+            require_production_tag(listings[name], name, digest, entry, patterns[name], origin)
         images.setdefault(name, {})[digest] = entry
 
     for item in inputs["images"]:

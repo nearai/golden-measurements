@@ -82,7 +82,21 @@
     ]
   },
   "image_tags": {
-    "not_production": ["staging", "staging-*", "latest", "dev", "dev-*", "temp-*", "feat-*", "test-*", "*-test-*"]
+    "production": {
+      "nearaidev/cloud-api": ["prod", "prod-[0-9]{8}-[0-9a-f]{7}"],
+      "nearaidev/cvm-ingress": ["prod", "prod-[0-9]{8}-[0-9a-f]{7}"],
+      "nearaidev/compose-manager": ["prod", "prod-[0-9]{8}-[0-9a-f]{7}"],
+      "nearaidev/compose-manager-launcher": ["prod", "prod-[0-9]{8}-[0-9a-f]{7}"],
+      "nearaidev/compose-manager-otelcol": ["prod", "prod-[0-9]{8}-[0-9a-f]{7}"],
+      "nearaidev/vllm-proxy-rs": ["prod", "prod-[0-9]{8}-[0-9a-f]{7}"],
+      "nearaidev/vllm": [
+        "v[0-9]+[.][0-9]+[.][0-9]+-(dsv41|kimi-k31|pd-router|request-bounds)-r[0-9]+"
+      ],
+      "nearaidev/sglang": [
+        "v[0-9]+[.][0-9]+[.][0-9]+-(glm53|secure)-r[0-9]+",
+        "glm53-(hicache-w4afp8|admission-reserve)-v[0-9]+"
+      ]
+    }
   },
   "upstream": [
     {

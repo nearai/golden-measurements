@@ -86,7 +86,12 @@ def make_inputs():
                     "build_env": {"FLAG": "1"}}],
         "compose_images": {"allowed": [{"repo": "nearai/compose-example",
                                         "workflow_prefix": ".github/workflows/publish-", "ref": "refs/heads/main"}]},
-        "image_tags": {"not_production": ["staging", "staging-*", "latest"]},
+        "image_tags": {"production": {
+            "nearaidev/app": ["prod", "v[0-9]+[.][0-9]+[.][0-9]+"],
+            "nearaidev/engine": ["prod", "prod-[0-9]+", "prod-[0-9]{8}-[0-9a-f]{7}", "v[0-9]+",
+                                 "v[0-9]+[.][0-9]+[.][0-9]+", "v0[.]34[.]0-dsv41-r14", "glm53-hicache-w4afp8-v12"],
+            "nearaidev/other": ["v0[.]34[.]0-dsv41-r14"],
+        }},
         "upstream": [],
         "compose_files": {"repo": "nearai/compose-example", "ref": "refs/heads/main", "glob": "prod/*.yaml"},
         "os_images": [{"hash": "4" * 64, "id": "os:test", "kind": "inference", "archive": "https://example.org/a.tar.gz",
