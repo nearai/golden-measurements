@@ -256,6 +256,23 @@
             "hugepages": false,
             "ovmf_variant": "pre202505"
           }
+        },
+        {
+          "mrtd": "e107136c99ae1745ab299e9462927890b7b1c984d5ef53fa5830584ad4246db663fdf96563b913e9e2471906b26f7aae",
+          "rtmr0": "aebc82ac0a49277109180dd52284e8f9a7a40f17ba6839cea63562bf00ede039995feeda52211ea6ad93a4239e6235f2",
+          "rtmr1": "786417fa26b5d90d1289025506055e511ff09fd608f4727bb3cf159279a52af23117b6248024d0b186aceabebf6f86ec",
+          "rtmr2": "41800152afda682372d33b484e357002e2b179f64b7882e0f0529ad2373ad93898a3b4d3ffb9a433f406b986d4f4f291",
+          "vm_config": {
+            "vcpus": 48,
+            "memory_bytes": 1649267441664,
+            "qemu": "9.2.1",
+            "gpus": 11,
+            "nvswitches": 0,
+            "pci_hole64_size": 1125899906842624,
+            "hotplug_off": true,
+            "hugepages": false,
+            "ovmf_variant": "pre202505"
+          }
         }
       ]
     },
@@ -271,6 +288,21 @@
           "vm_config": {
             "vcpus": 192,
             "memory_bytes": 1288490188800,
+            "qemu": "10.2.1",
+            "gpus": 8,
+            "nvswitches": 0,
+            "pci_hole64_size": 8796093022208,
+            "hotplug_off": true,
+            "hugepages": false,
+            "vcpu_type": "EPYC-v4",
+            "guest_features": 1
+          }
+        },
+        {
+          "measurement": "88eb78db63abd0a11b69563da09dd4e9088a73a4c80a6661aae04061c9e7d57f88723640bc6246583c80859f1ff5778e",
+          "vm_config": {
+            "vcpus": 192,
+            "memory_bytes": 1717986918400,
             "qemu": "10.2.1",
             "gpus": 8,
             "nvswitches": 0,
