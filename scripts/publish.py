@@ -43,6 +43,13 @@ SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 TIME_SHAPE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
 # The shape of an image name (a key of images). It mirrors the pattern in schema/golden-measurements.schema.json.
 IMAGE_NAME = re.compile(r"[a-z0-9][a-z0-9._/-]*")
+# The formats of the apps and kms_roots tables. They mirror the patterns in schema/golden-measurements.schema.json.
+APP_ID = re.compile(r"[0-9a-f]{40}")
+K256 = re.compile(r"0[23][0-9a-f]{64}")
+HEX = re.compile(r"(?:[0-9a-f]{2})+")
+KMS_ID = re.compile(r"kms:[A-Za-z0-9._-]+")
+APP_KINDS = ("cloud_api", "inference")
+PLATFORMS = ("tdx", "snp")
 MANIFEST_TYPES = ",".join([
     "application/vnd.oci.image.index.v1+json", "application/vnd.docker.distribution.manifest.list.v2+json",
     "application/vnd.oci.image.manifest.v1+json", "application/vnd.docker.distribution.manifest.v2+json"])
@@ -338,11 +345,103 @@ def reject_duplicate_tracked(inputs: dict) -> None:
         seen.add(name)
 
 
+def load_json(text: str):
+    """json.loads that refuses an object with a repeated member name (json.loads keeps the last one silently)."""
+    def pairs(items):
+        names = [name for name, _ in items]
+        repeated = sorted({name for name in names if names.count(name) > 1})
+        if repeated:
+            raise ValueError(f"repeated member name {repeated[0]!r}")
+        return dict(items)
+    return json.loads(text, object_pairs_hook=pairs)
+
+
+def full(pattern: re.Pattern, value) -> bool:
+    return isinstance(value, str) and bool(pattern.fullmatch(value))
+
+
+def table_items(inputs: dict, table: str, keys: set[str]):
+    """The items of the optional inputs list `table` with their labels. Each is an object with exactly `keys`, and may
+    have a note."""
+    items = inputs.get(table, [])
+    if not isinstance(items, list):
+        raise Rejected(f"inputs: {table} must be a list")
+    for number, item in enumerate(items):
+        label = f"inputs: {table}[{number}]"
+        if not isinstance(item, dict) or set(item) - {"note"} != keys:
+            raise Rejected(f"{label} must be an object with the keys {', '.join(sorted(keys))} and an optional note")
+        yield label, item
+
+
+def reject_tables(inputs: dict, previous: dict) -> None:
+    """The optional lists apps and kms_roots are well formed, have no duplicates and name only known KMS roots.
+
+    When apps are listed, the keys block of the inputs must agree with the two lists."""
+    if "apps" in inputs and "kms_roots" not in inputs:
+        raise Rejected("inputs: apps needs kms_roots")
+    published = previous.get("kms_roots", {})
+    roots: dict[str, dict] = {}
+    ca_keys = {entry["ca_public_key"]: key for key, entry in published.items()}
+    listed_ca_keys: set[str] = set()
+    for label, item in table_items(inputs, "kms_roots", {"k256", "id", "ca_public_key", "accepted_mr_kms"}):
+        if not full(K256, item["k256"]):
+            raise Rejected(f"{label}: k256 must be a compressed secp256k1 key, 66 lower-case hex characters")
+        if not full(KMS_ID, item["id"]):
+            raise Rejected(f"{label}: id must be kms: followed by a name")
+        if not full(HEX, item["ca_public_key"]):
+            raise Rejected(f"{label}: ca_public_key must be lower-case hex")
+        values = item["accepted_mr_kms"]
+        if not isinstance(values, list) or not all(full(HEX, value) for value in values):
+            raise Rejected(f"{label}: accepted_mr_kms must be a list of lower-case hex strings")
+        if len(set(values)) != len(values):
+            raise Rejected(f"{label}: accepted_mr_kms repeats a value")
+        if item["k256"] in roots:
+            raise Rejected(f"{label}: a second item with this k256")
+        if item["ca_public_key"] in listed_ca_keys or ca_keys.get(item["ca_public_key"], item["k256"]) != item["k256"]:
+            raise Rejected(f"{label}: ca_public_key is already used by another KMS root")
+        listed_ca_keys.add(item["ca_public_key"])
+        roots[item["k256"]] = item
+    apps: dict[str, dict] = {}
+    for label, item in table_items(inputs, "apps", {"app_id", "kind", "platforms", "kms_root"}):
+        if not full(APP_ID, item["app_id"]):
+            raise Rejected(f"{label}: app_id must be 40 lower-case hex characters")
+        if item["kind"] not in APP_KINDS:
+            raise Rejected(f"{label}: kind must be one of {', '.join(APP_KINDS)}")
+        platforms = item["platforms"]
+        if (not isinstance(platforms, list) or not platforms or not all(p in PLATFORMS for p in platforms)
+                or len(set(platforms)) != len(platforms)):
+            raise Rejected(f"{label}: platforms must be a non-empty list of unique values from {', '.join(PLATFORMS)}")
+        if item["app_id"] in apps:
+            raise Rejected(f"{label}: a second item with this app_id")
+        root_key = item["kms_root"]
+        if not isinstance(root_key, str) or (root_key not in roots and root_key not in published):
+            raise Rejected(f"{label}: kms_root is not a known KMS root")
+        apps[item["app_id"]] = item
+    if not apps:
+        return
+    keys = inputs["keys"]
+    if (not isinstance(keys.get("app_ids"), dict) or not all(isinstance(v, str) for v in keys["app_ids"].values())
+            or not isinstance(keys.get("kms_root_k256"), str) or not isinstance(keys.get("accepted_mr_kms"), list)):
+        raise Rejected("inputs: keys needs app_ids (strings), kms_root_k256 (a string) and accepted_mr_kms (a list)")
+    for kind, app_id in keys["app_ids"].items():
+        app = apps.get(app_id)
+        if app is None or app["kind"] != kind:
+            raise Rejected(f"inputs: keys.app_ids.{kind} is not a listed app of that kind")
+        if app["kms_root"] != keys["kms_root_k256"]:
+            raise Rejected(f"inputs: keys.app_ids.{kind} names another KMS root than keys.kms_root_k256")
+    root = roots.get(keys["kms_root_k256"])
+    if root is None:
+        raise Rejected("inputs: keys.kms_root_k256 is not a listed KMS root")
+    if any(value not in root["accepted_mr_kms"] for value in keys["accepted_mr_kms"]):
+        raise Rejected("inputs: keys.accepted_mr_kms has a value that its KMS root does not list")
+
+
 def collect(inputs: dict, net, previous: dict) -> dict:
     """Everything the sources say today, without valid_from."""
     reject_pins(inputs)
     reject_duplicate_tracked(inputs)
     reject_upstream(inputs)
+    reject_tables(inputs, previous)
     patterns = not_production_patterns(inputs)
     listings: dict[str, list[dict]] = {}
     known = {(n, d) for n, ds in previous.get("images", {}).items() for d in ds}
@@ -402,8 +501,11 @@ def collect(inputs: dict, net, previous: dict) -> dict:
                 add(name, digest, lambda: {"upstream": True}, f"compose file {path}")
 
     os_images = {o["hash"]: {k: v for k, v in o.items() if k not in ("hash", "note")} for o in inputs["os_images"]}
+    apps = {a["app_id"]: {k: v for k, v in a.items() if k not in ("app_id", "note")} for a in inputs.get("apps", [])}
+    kms_roots = {r["k256"]: {k: v for k, v in r.items() if k not in ("k256", "note")}
+                 for r in inputs.get("kms_roots", [])}
     return {"images": images, "compose_files": compose_files, "os_images": os_images, "keys": inputs["keys"],
-            "compose_refs": compose_refs}
+            "apps": apps, "kms_roots": kms_roots, "compose_refs": compose_refs}
 
 
 def merge_keys(old: dict | None, new: dict, allow_change: bool) -> dict:
@@ -440,12 +542,45 @@ def append_shapes(key: str, published: dict, wanted: dict, valid_from: str) -> N
             published["shapes"].append({**bare(shape), "valid_from": valid_from})
 
 
+def add_table_entries(out: dict, found: dict, valid_from: str) -> set[str]:
+    """Add the new entries of kms_roots and apps and return the keys of the new KMS roots.
+
+    A published app entry cannot change, nor can the id or ca_public_key of a published KMS root. An entry that the
+    inputs no longer list stays. A table without entries is not created."""
+    added_roots = set()
+    for key, entry in found.get("kms_roots", {}).items():
+        published = out.get("kms_roots", {}).get(key)
+        if published is None:
+            out.setdefault("kms_roots", {})[key] = {**copy.deepcopy(entry), "valid_from": valid_from}
+            added_roots.add(key)
+        elif any(entry[field] != published[field] for field in ("id", "ca_public_key")):
+            raise Rejected(f"kms_roots[{key}]: the id and ca_public_key of a published KMS root cannot change")
+    for app_id, entry in found.get("apps", {}).items():
+        published = out.get("apps", {}).get(app_id)
+        if published is None:
+            out.setdefault("apps", {})[app_id] = {**copy.deepcopy(entry), "valid_from": valid_from}
+        elif (entry["kind"], entry["kms_root"], sorted(entry["platforms"])) != (
+                published["kind"], published["kms_root"], sorted(published["platforms"])):
+            raise Rejected(f"apps[{app_id}]: a published app entry cannot change")
+    return added_roots
+
+
+def append_mr_kms(key: str, published: dict, wanted: list[str]) -> None:
+    """Append the KMS measurements of the inputs that a published KMS root does not have yet. A value that the inputs no
+    longer list stays. A root that has a revoked_at gains none."""
+    new = [value for value in wanted if value not in published["accepted_mr_kms"]]
+    if new and "revoked_at" in published:
+        print(f"warning: kms_roots[{key}] is revoked; no accepted_mr_kms value is added", file=sys.stderr)
+        return
+    published["accepted_mr_kms"] += new
+
+
 def parse_revoked(inputs: dict) -> dict:
     """The revocations the inputs ask for, as {target: (revoked_at, label)}.
 
-    A target is ("images", name, digest), ("compose_files", sha256) or ("os_images", hash). Each item of the optional
-    list `revoked` names exactly one entry and a time; any other shape is rejected, as are two items that name one
-    entry with different times."""
+    A target is ("images", name, digest), ("compose_files", sha256), ("os_images", hash), ("apps", app id) or
+    ("kms_roots", k256). Each item of the optional list `revoked` names exactly one entry and a time; any other shape
+    is rejected, as are two items that name one entry with different times."""
     items = inputs.get("revoked", [])
     if not isinstance(items, list):
         raise Rejected("inputs: revoked must be a list")
@@ -455,9 +590,9 @@ def parse_revoked(inputs: dict) -> dict:
         if not isinstance(item, dict):
             raise Rejected(f"{label} must be an object")
         label += " " + json.dumps(item, sort_keys=True)
-        subject = [k for k in ("image", "compose_file", "os_image") if k in item]
+        subject = [k for k in ("image", "compose_file", "os_image", "app", "kms_root") if k in item]
         if len(subject) != 1:
-            raise Rejected(f"{label}: name exactly one of image, compose_file or os_image")
+            raise Rejected(f"{label}: name exactly one of image, compose_file, os_image, app or kms_root")
         kind = subject[0]
         if set(item) != {kind, "revoked_at"} | ({"digest"} if kind == "image" else set()):
             raise Rejected(f"{label}: expected the keys {kind}{', digest' if kind == 'image' else ''} and revoked_at")
@@ -478,6 +613,14 @@ def parse_revoked(inputs: dict) -> dict:
             if not SHA256_HEX.fullmatch(item["compose_file"]):
                 raise Rejected(f"{label}: compose_file must be 64 lower-case hex characters")
             target = ("compose_files", item["compose_file"])
+        elif kind == "app":
+            if not APP_ID.fullmatch(item["app"]):
+                raise Rejected(f"{label}: app must be 40 lower-case hex characters")
+            target = ("apps", item["app"])
+        elif kind == "kms_root":
+            if not K256.fullmatch(item["kms_root"]):
+                raise Rejected(f"{label}: kms_root must be a compressed secp256k1 key, 66 lower-case hex characters")
+            target = ("kms_roots", item["kms_root"])
         else:
             target = ("os_images", item["os_image"])
         if target in wanted and wanted[target][0] != when:
@@ -495,7 +638,7 @@ def apply_revocations(out: dict, wanted: dict, published_at: datetime) -> None:
     earliest, latest = published_at - REVOCATION_WINDOW, published_at + REVOCATION_WINDOW
     for target, (when, label) in wanted.items():
         table, *path = target
-        entry = out[table].get(path[0], {}).get(path[1]) if table == "images" else out[table].get(path[0])
+        entry = out[table].get(path[0], {}).get(path[1]) if table == "images" else out.get(table, {}).get(path[0])
         if entry is None:
             raise Rejected(f"{label}: no such entry in the file")
         if "revoked_at" in entry and entry["revoked_at"] != when:
@@ -522,8 +665,9 @@ def warn_revoked_in_use(out: dict, found: dict) -> None:
 
 
 def merge(previous: dict, inputs: dict, found: dict, published_at: datetime, allow_keys_change: bool = False) -> dict:
-    """Append-only merge: existing entries are untouched except that an entry may gain revoked_at and an OS image
-    entry may gain shapes. New entries and new shapes are valid 4 hours after publication."""
+    """Append-only merge: existing entries are untouched except that an entry may gain revoked_at, an OS image entry
+    may gain shapes and a KMS root may gain accepted_mr_kms values. New entries and new shapes are valid 4 hours after
+    publication."""
     wanted = parse_revoked(inputs)
     valid_from = fmt(published_at + DELAY)
     out = copy.deepcopy(previous)
@@ -541,10 +685,14 @@ def merge(previous: dict, inputs: dict, found: dict, published_at: datetime, all
         if key not in out["os_images"]:
             out["os_images"][key] = {**entry, "valid_from": valid_from}
             added_os.add(key)
-    apply_revocations(out, wanted, published_at)  # before the shapes, so that an entry revoked now gains none
+    added_roots = add_table_entries(out, found, valid_from)
+    apply_revocations(out, wanted, published_at)  # before shapes and accepted_mr_kms: an entry revoked now gains none
     for key, entry in found["os_images"].items():
         if key not in added_os:
             append_shapes(key, out["os_images"][key], entry, valid_from)
+    for key, entry in found.get("kms_roots", {}).items():
+        if key not in added_roots:
+            append_mr_kms(key, out["kms_roots"][key], entry["accepted_mr_kms"])
     warn_revoked_in_use(out, found)
     out["keys"] = merge_keys(previous.get("keys"), found["keys"], allow_keys_change)
     return out
@@ -563,6 +711,7 @@ def build(inputs: dict, net, previous: dict | None, published_at: datetime, allo
     parse_revoked(inputs)  # a malformed revocation fails before any network access
     reject_duplicate_tracked(inputs)  # so do a duplicate tracked image and a bad upstream list
     reject_upstream(inputs)
+    reject_tables(inputs, previous)
     document = merge(previous, inputs, collect(inputs, net, previous), published_at, allow_keys_change)
     rest = lambda d: {k: v for k, v in d.items() if k != "published_at"}
     changed = first_release or not previous or rest(document) != rest(previous)
@@ -585,11 +734,18 @@ def main(argv=None, net=None) -> int:
     published_at = (datetime.fromisoformat(args.published_at.replace("Z", "+00:00")) if args.published_at
                     else datetime.now(timezone.utc)).astimezone(timezone.utc).replace(microsecond=0)
     with open(args.inputs, encoding="utf-8") as handle:
-        inputs = json.load(handle)
+        inputs = load_json(handle.read())
     previous = None
-    if args.previous and os.path.exists(args.previous):
-        with open(args.previous, encoding="utf-8") as handle:
-            previous = json.load(handle)
+    if args.previous:  # a named previous file that is missing or unreadable is an error, not a first release
+        try:
+            with open(args.previous, encoding="utf-8") as handle:
+                previous = load_json(handle.read())
+        except (OSError, ValueError) as error:
+            print(f"error: cannot read the previous file: {error}", file=sys.stderr)
+            return 1
+        if not isinstance(previous, dict) or previous.get("schema_version") != 1:
+            print("error: the previous file is not a golden measurements file (schema_version 1)", file=sys.stderr)
+            return 1
     try:
         document, changed = build(inputs, net or Network(), previous, published_at, args.allow_keys_change,
                                     first_release=args.first_release)

@@ -4,6 +4,7 @@
   "type": "object",
   "additionalProperties": false,
   "required": ["schema_version", "environment", "published_at", "signing", "images", "compose_files", "os_images", "keys"],
+  "dependentRequired": {"apps": ["kms_roots"]},
   "properties": {
     "schema_version": {"const": 1},
     "environment": {"type": "string", "minLength": 1},
@@ -38,6 +39,16 @@
       "type": "object",
       "additionalProperties": false,
       "patternProperties": {"^[0-9a-f]{64}$": {"$ref": "#/$defs/os_entry"}}
+    },
+    "apps": {
+      "type": "object",
+      "additionalProperties": false,
+      "patternProperties": {"^[0-9a-f]{40}$": {"$ref": "#/$defs/app_entry"}}
+    },
+    "kms_roots": {
+      "type": "object",
+      "additionalProperties": false,
+      "patternProperties": {"^0[23][0-9a-f]{64}$": {"$ref": "#/$defs/kms_root_entry"}}
     },
     "keys": {
       "type": "object",
@@ -110,6 +121,30 @@
         "archive": {"type": "string", "pattern": "^https://"},
         "computed_with": {"type": "string", "minLength": 1},
         "shapes": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/shape"}},
+        "valid_from": {"$ref": "#/$defs/time"},
+        "revoked_at": {"$ref": "#/$defs/time"}
+      }
+    },
+    "app_entry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "platforms", "kms_root", "valid_from"],
+      "properties": {
+        "kind": {"enum": ["cloud_api", "inference"]},
+        "platforms": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"enum": ["tdx", "snp"]}},
+        "kms_root": {"type": "string", "pattern": "^0[23][0-9a-f]{64}$"},
+        "valid_from": {"$ref": "#/$defs/time"},
+        "revoked_at": {"$ref": "#/$defs/time"}
+      }
+    },
+    "kms_root_entry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "ca_public_key", "accepted_mr_kms", "valid_from"],
+      "properties": {
+        "id": {"type": "string", "pattern": "^kms:[A-Za-z0-9._-]+$"},
+        "ca_public_key": {"$ref": "#/$defs/hex"},
+        "accepted_mr_kms": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/hex"}},
         "valid_from": {"$ref": "#/$defs/time"},
         "revoked_at": {"$ref": "#/$defs/time"}
       }
