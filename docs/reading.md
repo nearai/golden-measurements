@@ -4,6 +4,9 @@ This guide is for an engineer who builds a verifier. You have the golden measure
 report from a confidential VM, and you want to decide whether that VM runs approved code. The guide explains what
 the file contains, how to check that you have the right file, and how to use it together with a report.
 
+It does not cover how the file is built ([build.md](build.md)) or how to review a new release before its entries
+count ([reviewing.md](reviewing.md)). A short overview is in the [README](../README.md).
+
 A confidential VM here is a virtual machine whose memory is protected by Intel TDX or AMD SEV-SNP (hardware
 features that isolate a VM from its host) and which can produce a signed attestation report about what it booted
 and what it runs.
