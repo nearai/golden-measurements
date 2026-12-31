@@ -142,7 +142,7 @@ jobs:
           old = entries(json.load(open(sys.argv[1]))) if sys.argv[1] else {}
           added = [path for path in new if path not in old]
           print(f'Added entries: {len(added)}')
-          for table in ('images', 'compose_files', 'os_images'):
+          for table in ('images', 'compose_files', 'os_images', 'apps', 'kms_roots'):
               print(f'- {table}: {sum(path.startswith(table + "[") for path in added)}')
           document = json.load(open('dist/golden-measurements.json'))
           images = sorted(
@@ -162,11 +162,22 @@ jobs:
                       shapes.append(f'{entry["id"]} {key} vcpus {vm.get("vcpus", "?")} '
                                     f'memory_bytes {vm.get("memory_bytes", "?")} gpus {vm.get("gpus", "?")}')
           shapes.sort()
+          apps = sorted(
+              f'{key} {entry["kind"]} {",".join(entry["platforms"])}'
+              for key, entry in document.get('apps', {}).items() if f'apps[{key}]' in added)
+          roots = sorted(
+              f'{entry["id"]} {key}'
+              for key, entry in document.get('kms_roots', {}).items() if f'kms_roots[{key}]' in added)
+          measurements = sorted(
+              f'{entry["id"]} {value}'
+              for key, entry in document.get('kms_roots', {}).items() if f'kms_roots[{key}]' in old
+              for value in entry['accepted_mr_kms'] if value not in old[f'kms_roots[{key}]']['accepted_mr_kms'])
           revoked = sorted(
               path + ' revoked_at ' + entry['revoked_at'] for path, entry in new.items()
               if 'revoked_at' in entry and 'revoked_at' not in old.get(path, {}))
           for title, lines in (('Images', images), ('Compose files', files), ('OS images', systems),
-                               ('OS image shapes', shapes), ('Revoked', revoked)):
+                               ('OS image shapes', shapes), ('Apps', apps), ('KMS roots', roots),
+                               ('KMS measurements', measurements), ('Revoked', revoked)):
               if lines:
                   print(f'\n{title}:')
                   for line in lines:

@@ -98,6 +98,27 @@ def make_inputs():
     }
 
 
+ROOT_KEY = "02" + "9" * 64  # the KMS root of the keys block of make_inputs
+OTHER_ROOT_KEY = "03" + "8" * 64
+CLOUD_APP, INFERENCE_APP, SNP_APP = "ab" * 20, "cd" * 20, "ef" * 20
+
+
+def make_table_inputs():
+    """make_inputs with the apps and kms_roots lists, in agreement with its keys block."""
+    inputs = make_inputs()
+    inputs["kms_roots"] = [
+        {"k256": ROOT_KEY, "id": "kms:one", "ca_public_key": "30" * 8, "accepted_mr_kms": ["ab" * 32]},
+        {"k256": OTHER_ROOT_KEY, "id": "kms:two", "ca_public_key": "31" * 8, "accepted_mr_kms": []},
+    ]
+    inputs["apps"] = [
+        {"app_id": CLOUD_APP, "kind": "cloud_api", "platforms": ["tdx"], "kms_root": ROOT_KEY},
+        {"app_id": INFERENCE_APP, "kind": "inference", "platforms": ["tdx"], "kms_root": ROOT_KEY},
+        {"app_id": SNP_APP, "kind": "inference", "platforms": ["snp"], "kms_root": OTHER_ROOT_KEY,
+         "note": "not published"},
+    ]
+    return inputs
+
+
 def make_document(published_at=T0, net=None, previous=None, inputs=None):
     document, _ = publish.build(inputs or make_inputs(), net or FakeNetwork(), previous, published_at)
     return document

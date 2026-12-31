@@ -112,8 +112,12 @@ the release `prod-2026-12-14`. Example of the top level (maps shortened):
 | `compose_files` | object | Compose files, keyed by SHA-256 (section 4.2). |
 | `os_images` | object | Operating system images, keyed by OS image hash (section 4.3). |
 | `keys` | object | Key material (section 4.4). |
+| `apps` | object | Optional. Applications, keyed by application id (section 4.5). A file that has `apps` also has `kms_roots`. |
+| `kms_roots` | object | Optional. Roots of the key management service, keyed by public key (section 4.6). |
 
 All times in the file are UTC and use the form `YYYY-MM-DDTHH:MM:SSZ`.
+
+Within `schema_version` 1, members and tables can be added. A reader ignores the members it does not know.
 
 ### 4.1 `images`
 
@@ -276,8 +280,8 @@ The keys of `vm_config`:
 | `vcpus` | integer | Number of virtual CPUs. Required. |
 | `memory_bytes` | integer | VM memory in bytes. Required. |
 | `qemu` | string | Version of the QEMU hypervisor that runs the VM. Required. |
-| `gpus` | integer | Number of GPUs passed through to the VM. `0` for the API gateway VM. Required. |
-| `nvswitches` | integer | Number of NVLink switches passed through. Optional. |
+| `gpus` | integer | Number of GPUs, as the VM's configuration reports it. `0` for the API gateway VM. A VM whose NVLink switches are attached as GPU devices counts them here. Required. |
+| `nvswitches` | integer | Number of NVLink switches, as the VM's configuration reports it. `0` for a VM whose switches are attached as GPU devices and counted under `gpus`. Optional. |
 | `pci_hole64_size` | integer | Size of the 64-bit PCI address window, in bytes. Optional. |
 | `hotplug_off` | boolean | Whether PCI hot-plug is off. Optional. |
 | `hugepages` | boolean | Whether huge pages back the VM memory. Optional. |
@@ -291,6 +295,15 @@ replaying the event log (section 6).
 ### 4.4 `keys`
 
 `keys` has fixed fields. It has no history; see section 5.
+
+`keys` is kept for readers that predate the `apps` and `kms_roots` tables. It describes only the first KMS root and
+its two application ids. A reader that finds `apps` uses `apps` and `kms_roots` and does not use `keys`. A reader that
+finds no `apps` uses `keys`, also when the file has `kms_roots`.
+
+In every published file that has `apps`, `keys` agrees with the tables. The validation of each file enforces these
+rules: each `keys.app_ids.<kind>` is in `apps` with that kind, is not revoked, and names the root in
+`keys.kms_root_k256` as its `kms_root`; `keys.kms_root_k256` is in `kms_roots` and is not revoked; and every value of
+`keys.accepted_mr_kms` is in that root's `accepted_mr_kms`.
 
 ```json
 "keys": {
@@ -314,9 +327,88 @@ replaying the event log (section 6).
 | `app_ids.cloud_api` | string | The application id of the API gateway VM. |
 | `app_ids.inference` | string | The application id of the inference VMs. |
 
+### 4.5 `apps`
+
+A VM runs as an application, and its attestation report names the application id. `apps` maps an application id (40
+hex characters) to an entry. The `valid_from` times are shown as `...`:
+
+```json
+"apps": {
+  "284c9a1e083a2e66f8472366e34e0d19b79b5ddd": {
+    "kind": "inference",
+    "kms_root": "038634ac5ade03a57a106f6b7872e9f25491f459a527af189f108d4fdf0cd55868",
+    "platforms": ["snp"],
+    "valid_from": "..."
+  },
+  "2c0a0c96cb6dbd659bf1446e2f3fce58172ff91b": {
+    "kind": "inference",
+    "kms_root": "03612c94fef097909fdf3e1a3fc427e79943383f916490211d2fb76d80cb97948f",
+    "platforms": ["tdx"],
+    "valid_from": "..."
+  },
+  "deac5ce6f5418a5e563a1a1a607708632de57060": {
+    "kind": "inference",
+    "kms_root": "038634ac5ade03a57a106f6b7872e9f25491f459a527af189f108d4fdf0cd55868",
+    "platforms": ["snp"],
+    "valid_from": "..."
+  },
+  "f550fdfb4eb8ad787c1bcd423f091cbb4a4431ae": {
+    "kind": "cloud_api",
+    "kms_root": "03612c94fef097909fdf3e1a3fc427e79943383f916490211d2fb76d80cb97948f",
+    "platforms": ["tdx"],
+    "valid_from": "..."
+  }
+}
+```
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `kind` | string | `cloud_api` for the API gateway VM, or `inference` for a VM that serves a model. |
+| `platforms` | array of strings | The TEE kinds the application runs on: `tdx` (Intel TDX), `snp` (AMD SEV-SNP) or both. At least one. |
+| `kms_root` | string | The key in `kms_roots` of the KMS root that the application belongs to. |
+| `valid_from` | string | The time from which the entry counts. |
+| `revoked_at` | string | The time from which the entry no longer counts. Absent in a normal entry. |
+
+### 4.6 `kms_roots`
+
+The key management service (KMS) releases keys to VMs. `kms_roots` maps the root public key of a KMS, a compressed
+secp256k1 point in hex (66 characters), to an entry. The `valid_from` times are shown as `...`:
+
+```json
+"kms_roots": {
+  "03612c94fef097909fdf3e1a3fc427e79943383f916490211d2fb76d80cb97948f": {
+    "accepted_mr_kms": [
+      "22a6652c0ce74e50b549c0f9c21d53c5861598ec4d58cf3286d158104923bc56",
+      "6a64e679539b4cd3588fd7f9434974d95b176d607df6e43ddc432aeb3ca6009e"
+    ],
+    "ca_public_key": "3059301306072a8648ce3d020106082a8648ce3d03010703420004394aaed2c745e6a457cb835f7f47423f57ff3ead71b92abff6bdc14d905b319f2e13961b42c50740dae4498d9c51dd7a2e227660c9e5c504083cda06b6c11682",
+    "id": "kms:dstack-0.5",
+    "valid_from": "..."
+  },
+  "038634ac5ade03a57a106f6b7872e9f25491f459a527af189f108d4fdf0cd55868": {
+    "accepted_mr_kms": [],
+    "ca_public_key": "3059301306072a8648ce3d020106082a8648ce3d03010703420004680390d606a2267bc028d23228ca28d90a06460e62ab62632ff49cd9da2c21e37fa8c26a4706da10e02ddc234768d6b3d8bb410b24e62468d45adee4159bc5b1",
+    "id": "kms:dstack-0.6",
+    "valid_from": "..."
+  }
+}
+```
+
+The map key is an identifier. No field of an attestation report carries it, so a verifier cannot compare it with a
+report. The value that a verifier compares with a report is `ca_public_key`.
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `id` | string | A readable name of the KMS root, `kms:` followed by a name. |
+| `ca_public_key` | string | The CA public key of the root as reports name it: hex of the DER SubjectPublicKeyInfo. |
+| `accepted_mr_kms` | array of strings | The measurements of the KMS that are accepted under this root. It can be empty. |
+| `valid_from` | string | The time from which the entry counts. |
+| `revoked_at` | string | The time from which the entry no longer counts. Absent in a normal entry. |
+
 ## 5. When an entry counts
 
-An entry in `images`, `compose_files` or `os_images` is accepted at time `now` when both conditions hold:
+An entry in `images`, `compose_files`, `os_images`, `apps` or `kms_roots` is accepted at time `now` when both
+conditions hold:
 
 1. `valid_from <= now`.
 2. The entry has no `revoked_at`, or `now` is before its `revoked_at`.
@@ -344,10 +436,13 @@ accepted only while its entry is accepted, so the entry's `revoked_at` ends all 
 
 (Its `rtmr0` to `rtmr2` and other `vm_config` keys are left out here.)
 
-**Append-only.** In a new file, every entry of the previous file is still there and unchanged, with two exceptions:
-an entry can gain a `revoked_at`, and an OS image entry can gain shapes at the end of `shapes` (an entry that
-already has a `revoked_at` cannot gain shapes). Published shapes keep their order and content. In `keys`, values
-can be added to `accepted_mr_kms`. Nothing else changes. What this means when you read:
+**Append-only.** In a new file, every entry of the previous file is still there and unchanged, with three exceptions:
+an entry can gain a `revoked_at`, an OS image entry can gain shapes at the end of `shapes`, and a `kms_roots` entry
+can gain values at the end of `accepted_mr_kms` (an entry that already has a `revoked_at` cannot gain shapes or
+values). Published shapes and values keep their order and content. A published `apps` entry keeps its `kind`,
+`platforms` and `kms_root`. In `keys`, values can be added to `accepted_mr_kms`. Nothing else changes. A value added
+to `accepted_mr_kms` has no `valid_from` of its own. A `revoked_at` in `apps` or `kms_roots` does not change `keys`,
+so a reader that uses only `keys` does not see it. What this means when you read:
 
 - Several digests of the same image are valid at the same time. Production can run an older digest on one VM while a
   newer one runs on another. The file does not say which one is "current".
@@ -366,7 +461,8 @@ its evidence). The response has these parts that matter here:
 - `model_attestations[]`: one item per inference VM that serves the model.
 
 Some fields are JSON that is stored inside a JSON string. Parse them again before you read them:
-`info.vm_config`, `info.tcb_info.app_compose`, and `info.key_provider_info`. In an inference item,
+`info.vm_config`, `info.tcb_info.app_compose`, and `info.key_provider_info`. On AMD SEV-SNP, the `mr_config` member of
+`info.vm_config` is also a JSON string. In an inference item,
 `compose_manager_attestation.vm_config` and `compose_manager_attestation.event_log` are strings too.
 
 Names in the report and in the file differ for the VM shape. Map the keys of the report's `vm_config` to the keys of
@@ -402,8 +498,28 @@ Every field below is under `gateway_attestation.info`, written here as `info`.
    text that the VM started with. (`sha256` of the `app_compose` string equals `info.compose_hash`.) Extract every
    `image@sha256:<digest>` from the whole text of `docker_compose_file`, comments included (section 4.1), normalise
    each name, and look up `images[name][digest]`. Every image must be found and accepted.
-4. **Keys.** Compare `info.app_id` with `keys.app_ids.cloud_api`. Find the event with `event` equal to `mr-kms` in
-   `info.tcb_info.event_log`. Its `event_payload` is the KMS measurement. It must be in `keys.accepted_mr_kms`.
+4. **Keys.** The role of this VM is `cloud_api`. When the file has `apps`, use `apps` and `kms_roots` and not
+   `keys`:
+   - Find the TEE kind of the report. It is `snp` when the evidence is an AMD SEV-SNP report, which carries a launch
+     `MEASUREMENT`, and `tdx` when the evidence is an Intel TDX quote, which carries `mrtd` and the RTMR registers.
+   - Look up `apps[info.app_id]`. The entry must exist, be accepted, have `kind` equal to the role, and have the TEE
+     kind of the report in `platforms`.
+   - Look up `kms_roots[kms_root]`, with the `kms_root` of that entry. It must be accepted at `now` (section 5). An
+     application whose KMS root is not yet valid or is revoked fails this step.
+   - On Intel TDX, find the event with `event` equal to `key-provider` in `info.tcb_info.event_log`. Its
+     `event_payload` is hex of a JSON object with `name` and `id`. `id` must equal the root's `ca_public_key`. When
+     the root's `accepted_mr_kms` is not empty, find the event `mr-kms` too. Its `event_payload` is the KMS
+     measurement, and it must be in `accepted_mr_kms`.
+   - On AMD SEV-SNP, the application id is the `app_id` of the `mr_config` document (`info.vm_config.mr_config`) that
+     the report's `HOST_DATA` binds. Check that binding, and use that id in the first lookup. An SEV-SNP report has no
+     event log, so `accepted_mr_kms` and the `mr-kms` event do not apply; the `accepted_mr_kms` of such a root can be
+     empty. When the document has a `key_provider_id`, it must equal the root's `ca_public_key`. When it has none, the
+     report does not identify its KMS root and this check cannot be made: the result is "not available". "Not
+     available" is not a pass. The checks of the application id, `kind` and `platforms` still decide whether this
+     step passes. A caller that requires a verified KMS root treats "not available" as a failure.
+
+   When the file has no `apps`, also when it has `kms_roots`, compare `info.app_id` with `keys.app_ids.cloud_api`. Find
+   the event `mr-kms` in `info.tcb_info.event_log`. Its `event_payload` must be in `keys.accepted_mr_kms`.
 
 ### 6.2 Each inference VM (`model_attestations[]`)
 
@@ -415,7 +531,7 @@ Repeat these steps for every item of `model_attestations`. Every field below is 
    more, and often `nvswitches`.
 3. **Boot compose.** As in 6.1 step 3, with `info.tcb_info.app_compose`. The boot compose starts the compose manager
    (the program in the VM that starts further compose files), and its sidecar containers.
-4. **Keys.** As in 6.1 step 4, but compare `info.app_id` with `keys.app_ids.inference`.
+4. **Keys.** As in 6.1 step 4, but the role is `inference` (without `apps`, compare with `keys.app_ids.inference`).
 5. **Compose manager image after a self-update.** In `compose_manager_attestation.actions`, an action named
    `compose_manager_started` has an `image` field (`name@sha256:<digest>`). Normalise and look it up in `images`.
 6. **Running compose files.** `compose_manager_attestation.actions` is a list of actions the compose manager has
@@ -450,8 +566,8 @@ These checks stay with the verifier. The file has no lookup for them:
   (`compose_manager_attestation.actions_hash`). Check that both quotes of an inference item belong to the same VM.
   Check that `model_name` equals the model you asked for.
 - **Event log replay.** Replay each `event_log` to the `rtmr3` register of its quote and compare. The `app_id`, the
-  `mr-kms` event, the `os-image-hash` event and the compose hash that you read in `info` are trusted only after
-  this replay.
+  `key-provider` event, the `mr-kms` event, the `os-image-hash` event and the compose hash that you read in `info` are
+  trusted only after this replay.
 - **References inside a comment of a listed compose file.** By the rule of section 4.1 they are not looked up, so
   they have no `images` entry.
 - **Whether the compose file serves the model you asked for**, and what its weights revisions are. The file pins
@@ -472,8 +588,9 @@ Hashes and digests are shortened to 12 hex characters followed by `…`. The exa
    `vm_config` values (`vcpus` 64, `gpus` 8, `nvswitches` 4, and so on). Its registers equal the report's
    `info.tcb_info` registers: `mrtd` `e107136c99ae…`, `rtmr0` `bc122d143ab7…`, `rtmr1` `786417fa26b5…`, `rtmr2`
    `41800152afda…`. The shape has no `valid_from` of its own, so the entry's applies. Match.
-3. **Keys.** `info.app_id` `2c0a0c96cb6d…` equals `keys.app_ids.inference`. The `mr-kms` event payload
-   `22a6652c0ce7…` is the first value of `keys.accepted_mr_kms`. Match.
+3. **Keys.** This file has no `apps`, so `keys` applies. `info.app_id` `2c0a0c96cb6d…` equals
+   `keys.app_ids.inference`. The `mr-kms` event payload `22a6652c0ce7…` is the first value of `keys.accepted_mr_kms`.
+   Match.
 4. **Boot compose.** `sha256(app_compose)` equals `info.compose_hash` (`e4b83d924284…`). The `docker_compose_file`
    names four images with digests:
 
@@ -525,6 +642,33 @@ Hashes and digests are shortened to 12 hex characters followed by `…`. The exa
 
 Every lookup in the file passes. The example shows only what the file can say. The Intel quote, the GPU evidence,
 the nonce binding and the event log replay are still the verifier's job (end of section 6).
+
+### 7.1 The keys step when the file has `apps`
+
+Section 7 used a file without `apps`. These two examples use the `apps` and `kms_roots` tables. The first is an
+inference VM on Intel TDX, the second an inference VM on AMD SEV-SNP.
+
+**Intel TDX.** The report's `info.app_id` is `2c0a0c96cb6d…`.
+
+1. `apps["2c0a0c96cb6d…"]` exists. Its `kind` is `inference`, which is the role, and `platforms` is `["tdx"]`, which
+   holds the TEE kind of the report. It is accepted.
+2. Its `kms_root` is `03612c94fef0…`. `kms_roots["03612c94fef0…"]` exists (`id` `kms:dstack-0.5`) and is accepted.
+3. The `key-provider` event payload decodes to a JSON object whose `id` is `3059301306072a86…6c11682`, equal to the
+   `ca_public_key` of the root.
+4. The root's `accepted_mr_kms` is not empty. The `mr-kms` event payload is `22a6652c0ce7…`, the first value of the
+   list. Match. The step passes and the KMS root is verified.
+
+**AMD SEV-SNP.** The report's `mr_config` document, bound by `HOST_DATA`, has `app_id` `284c9a1e083a…`.
+
+1. `apps["284c9a1e083a…"]` exists. Its `kind` is `inference` and `platforms` is `["snp"]`. It is accepted.
+2. Its `kms_root` is `038634ac5ade…`. `kms_roots["038634ac5ade…"]` exists (`id` `kms:dstack-0.6`) and is accepted.
+   Its `accepted_mr_kms` is empty, and the report has no event log, so no `mr-kms` check applies.
+3. The `mr_config` document has no `key_provider_id`, so the report does not identify its KMS root. The KMS root
+   result is "not available", not "verified". The application id, `kind` and `platforms` checks passed, so the keys
+   step passes. A caller that requires a verified KMS root fails this VM here.
+
+An application id from the SEV-SNP example in the TDX report, or the other way round, fails step 1, because the TEE
+kind of the report is not in `platforms`.
 
 ## 8. Questions readers ask
 

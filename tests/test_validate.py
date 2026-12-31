@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from fakes import BUILD, D, T0, T1, FakeNetwork, clone, make_document, row, text_of  # noqa: E402
+from fakes import BUILD, D, T0, T1, FakeNetwork, clone, make_document, publish, row, text_of  # noqa: E402
 import validate  # noqa: E402
 
 
@@ -155,6 +155,9 @@ class InputsTest(unittest.TestCase):
         net.files = {"prod/a.yaml": b"x: 1\n"}
         document = json.loads(text_of(make_document(inputs=inputs, net=_Everything(net))))
         self.assertEqual(problems(document), [])
+        self.assertEqual(sorted(document["apps"]), sorted(a["app_id"] for a in inputs["apps"]))
+        self.assertEqual(sorted(document["kms_roots"]), sorted(r["k256"] for r in inputs["kms_roots"]))
+        publish.reject_tables(inputs, {})
 
 
 class _Everything:
